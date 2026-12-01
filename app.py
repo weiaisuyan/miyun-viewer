@@ -12,6 +12,7 @@ import base64
 import json
 import os
 import re
+import secrets
 import struct
 import subprocess
 import sys
@@ -34,6 +35,14 @@ try:
     import webview
 except Exception:      # pragma: no cover
     webview = None
+HAS_WEBVIEW = webview is not None
+
+# 本地 HTTP 只绑 127.0.0.1，但同机任何程序都能访问；用进程级随机令牌挡住。
+API_TOKEN = secrets.token_urlsafe(32)
+CSP = ("default-src 'self'; img-src 'self' data: blob: https://*.mi-img.com; media-src 'self' blob:; "
+       "script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
+       "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'")
+MAX_JSON_BODY = 8 * 1024 * 1024
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
@@ -47,6 +56,7 @@ from probe import (API, SEP, dpapi_protect, dpapi_unprotect, get_cookie,  # noqa
 import client_auth                                        # noqa: E402
 import keybag                                             # noqa: E402
 import cache_gc                                           # noqa: E402
+import safety                                             # noqa: E402
 import wv_cookies                                         # noqa: E402
 
 BASE = data_dir()                    # 打包后 = exe 所在目录（可写）
@@ -196,17 +206,13 @@ os.makedirs(CACHE_DIR, exist_ok=True)
 
 def cache_limit_bytes():
     """上限：自动 = 缓存盘剩余空间的一半；手动就用设置里的值。"""
-    if SETTINGS.get("cache_auto"):
-        try:
-            free = shutil.disk_usage(CACHE_DIR).free
-            return max(512 * 1024 * 1024, int(free * 0.5))
-        except Exception:
-            pass
     try:
-        return max(256 * 1024 * 1024,
-                   int(SETTINGS.get("cache_limit") or DEFAULT_CACHE_LIMIT))
+        free = shutil.disk_usage(CACHE_DIR).free
     except Exception:
-        return DEFAULT_CACHE_LIMIT
+        free = 0
+    return safety.cache_limit(free,
+                              SETTINGS.get("cache_limit") or DEFAULT_CACHE_LIMIT,
+                              bool(SETTINGS.get("cache_auto")))
 
 
 cache_gc.CACHE_LIMIT = cache_limit_bytes()
@@ -371,6 +377,8 @@ def cdp_port_for_startup():
 
 def device_login_start():
     """开一个内嵌窗口做设备验证登录（密码 + 手机验证码）。"""
+    if not HAS_WEBVIEW:
+        raise RuntimeError("当前运行环境缺少 pywebview，设备登录不可用；请改用扫码登录")
     with DEVICE_LOCK:
         if DEVICE["running"]:
             print("[登录] 设备登录窗口已经开着")
@@ -509,8 +517,8 @@ def device_login_start():
                     break
             try:
                 save_session(s, merge=True)       # 先把新 passToken 落盘
-            except Exception:
-                pass
+            except Exception as e:
+                print("[登录] 登录窗口取票后落盘失败：%s" % e)
 
             if not ok:
                 # 窗口里只拿到 passToken 也没关系，用它走静默续期换票
@@ -702,8 +710,8 @@ def _silent_relogin_once():
         AUTH["ok"] = True
     try:
         save_session(s, merge=True)     # 合并 + 去重 + 原子写
-    except Exception:
-        pass
+    except Exception as e:
+        print("[登录] 静默续期后落盘失败：%s" % e)
     print("[登录] 用 passToken 静默续期成功，serviceToken 长度 %d" % len(tok))
     return True
 
@@ -923,7 +931,24 @@ def _my_cookies_map():
 # 批量扫描模式：时间轴要探测几百次，每次都落盘（DPAPI 加密 + fsync）会把
 # 178 秒耗在磁盘 I/O 上（实测：独立脚本 16 秒 vs 走 api_get 178 秒）。
 # 置 True 时 _sync_token 只更新内存里的 TOKEN，最后统一存一次。
-BULK_SCAN = [False]
+_BULK = {"n": 0}
+_BULK_LOCK = threading.Lock()
+
+
+def bulk_begin():
+    """批量操作开始：暂停逐条落盘。用计数器，避免并发任务互相还原错开关。"""
+    with _BULK_LOCK:
+        _BULK["n"] += 1
+
+
+def bulk_end():
+    with _BULK_LOCK:
+        _BULK["n"] = max(0, _BULK["n"] - 1)
+
+
+def in_bulk():
+    with _BULK_LOCK:
+        return _BULK["n"] > 0
 
 
 def _sync_token(s):
@@ -966,12 +991,12 @@ def _sync_token(s):
     try:
         # 批量扫描（时间轴探测）时不落盘：每次 DPAPI+fsync 约 0.4 秒，
         # 几百次探测会从 16 秒劣化到 178 秒。扫完由调用方统一存一次。
-        if BULK_SCAN[0]:
+        if in_bulk():
             return
         if save_session(s, merge=True):
             print("[登录] 服务端新下发的 cookie 已写回磁盘")
-    except Exception:
-        pass
+    except Exception as e:
+        print("[登录] 轮换票落盘失败：%s" % e)
 
 
 def api_get(path, **params):
@@ -1428,7 +1453,7 @@ def _todo_max_ids():
         nxt = d.get("syncToken")
         guard += 1
         if (not d.get("hasMore") or not isinstance(nxt, dict)
-                or nxt == token or guard > 30):
+                or nxt == token or guard > 60):
             break
         token = nxt
     mx, ms = (max(ids) if ids else 7000), (max(sorts) if sorts else 0)
@@ -2900,7 +2925,10 @@ def _todo_fetch_all(min_at=0):
             if isinstance(nxt, dict):
                 last_token = nxt
             guard += 1
-            if not d.get("hasMore") or not fresh or not isinstance(nxt, dict) or guard > 30:
+            # 小米接口现在会先回 0 条 + hasMore=true（实测连回两页空页，第三页才出记录）。
+            # 以前这里用「not fresh」当结束条件，第一页空就直接退出，列表永远是 0 条。
+            # 结束只看 hasMore / token 是否还变化；空页交给 guard 兜底。
+            if not d.get("hasMore") or not isinstance(nxt, dict) or guard > 60:
                 break
             if nxt == token:
                 break
@@ -2999,7 +3027,7 @@ def todo_sync():
                 last = nxt
             guard += 1
             if (not d.get("hasMore") or not isinstance(nxt, dict)
-                    or nxt == token or guard > 10):
+                    or nxt == token or guard > 60):
                 break
             token = nxt
     except Exception as e:
@@ -3114,7 +3142,7 @@ def _todo_find_record(tid):
         nxt = d.get("syncToken")
         guard += 1
         if (not d.get("hasMore") or not isinstance(nxt, dict)
-                or nxt == token or guard > 30):
+                or nxt == token or guard > 60):
             break
         token = nxt
     return None
@@ -3340,12 +3368,15 @@ def todo_toggle(tid, done):
     return {"ok": True, "done": bool(done)}
 
 
-def todo_update(tid, title, subs=None):
-    """修改一条代办的标题和子项。
+def todo_update(tid, title, subs=None, done=None):
+    """修改一条代办的标题、子项和完成状态。
 
     和 todo_toggle 一样必须带上一版 eTag，否则服务端认为冲突、什么都不改。
     subs 里每项是 {"text": ..., "done": bool}；已有子项的完成状态要保留，
     否则用户改个错别字就会把所有子项打回未完成。
+
+    done 传 None 表示不改完成状态；传 True/False 就在同一次请求里一起写。
+    批量编辑必须一次写完，否则「标题改了、完成状态没改」会留下半截状态。
     """
     tid = str(tid)
     title = (title or "").strip()
@@ -3371,11 +3402,15 @@ def todo_update(tid, title, subs=None):
         list_type = 0
 
     enc, info = encrypt_fields({"content": content, "plainText": plain})
+    now = int(time.time() * 1000)
     ent = dict(rec["contentJson"]["entity"])
     ent["assets"] = []
     ent.update({"content": enc["content"], "plainText": enc["plainText"],
                 "listType": list_type, "encryptInfo": info,
-                "lastModifiedTime": int(time.time() * 1000)})
+                "lastModifiedTime": now})
+    if done is not None:
+        ent["isFinish"] = 1 if done else 0
+        ent["markFinishTime"] = now if done else 0
     res = api_post_form("/todo/v1/user/records/%s/update" % tid, {
         "record": json.dumps({"type": "entity", "contentJson": ent},
                              ensure_ascii=False),
@@ -3615,31 +3650,109 @@ def _pick_appkey(bag):
     return ver, bag[str(ver)]
 
 
-def _prep_encrypted(path, bag):
-    """读文件 -> 分块加密，返回 encryptInfo / 各块密文与校验值 / 整文件 sha1。"""
+def _spool_encrypted(path, bag, job=None):
+    """读文件 -> 分块加密 -> 逐块写到临时目录，返回元数据。
+
+    旧实现把全部密文放在 blocks 列表里，4GB 文件就要常驻 4GB 内存。
+    现在内存只保留一个块，代价是上传期间多占一份文件大小的磁盘；
+    上传成功或失败都会删掉临时目录。
+    """
     ver, ak = _pick_appkey(bag)
     rk, iv = os.urandom(32), os.urandom(16)
     wrapped = AESGCM(ak).encrypt(iv, rk, None) + struct.pack(">I", zlib.crc32(rk))
     info = {"appKeyVersion": ver, "recordIV": _b64u_nopad(iv),
             "encryptedRecordKey": _b64u_nopad(wrapped)}
-    h_all, h_enc, blocks = hashlib.sha1(), hashlib.sha1(), []
+    os.makedirs(UP_TMP, exist_ok=True)
+    spool = os.path.join(UP_TMP, "blk_" + uuid.uuid4().hex[:12])
+    os.makedirs(spool, exist_ok=True)
+    h_all, h_enc, metas = hashlib.sha1(), hashlib.sha1(), []
+    try:
+        with open(path, "rb") as f:
+            idx = 0
+            while True:
+                raw = f.read(UP_BLOCK)
+                if not raw:
+                    break
+                h_all.update(raw)
+                enc = aes_ctr(rk, calc_block_iv(iv, idx), raw)
+                h_enc.update(enc)
+                fp = os.path.join(spool, "%06d.bin" % idx)
+                with open(fp, "wb") as g:
+                    g.write(enc)
+                metas.append({"enc": fp, "size": len(raw),
+                              "sha1": hashlib.sha1(raw).hexdigest(),
+                              "md5": hashlib.md5(raw).hexdigest(),
+                              "encryptedSha1": hashlib.sha1(enc).hexdigest()})
+                idx += 1
+                if job is not None:
+                    job["phase"] = "加密 %d 块" % idx
+    except Exception:
+        shutil.rmtree(spool, ignore_errors=True)
+        raise
+    info["encryptedSha1"] = h_enc.hexdigest()
+    return {"info": info, "metas": metas, "sha1": h_all.hexdigest(),
+            "size": os.path.getsize(path), "spool": spool}
+
+
+def _iter_plain_blocks(path):
+    """没开加密的老账号：逐块读原文件，不在内存里堆整份。"""
     with open(path, "rb") as f:
-        idx = 0
         while True:
             raw = f.read(UP_BLOCK)
             if not raw:
                 break
-            h_all.update(raw)
-            enc = aes_ctr(rk, calc_block_iv(iv, idx), raw)
-            h_enc.update(enc)
-            blocks.append({"enc": enc, "size": len(raw),
-                           "sha1": hashlib.sha1(raw).hexdigest(),
-                           "md5": hashlib.md5(raw).hexdigest(),
-                           "encryptedSha1": hashlib.sha1(enc).hexdigest()})
-            idx += 1
-    info["encryptedSha1"] = h_enc.hexdigest()
-    return {"info": info, "blocks": blocks, "sha1": h_all.hexdigest(),
-            "size": os.path.getsize(path)}
+            yield {"enc": raw, "size": len(raw)}
+
+
+def _upload_blocks(kss, blocks, job=None):
+    """逐块 POST 到 node_urls[0]，返回 commit_metas。
+
+    blocks 可以是生成器；每项 {"enc": 密文字节或临时文件路径, "size": n}。
+    """
+    node = (kss.get("node_urls") or [""])[0]
+    metas = kss.get("block_metas") or []
+    commits = []
+    it = iter(blocks)
+    for i, bm in enumerate(metas):
+        try:
+            blk = next(it)
+        except StopIteration:
+            blk = None
+        if bm.get("is_existed") == 1 and bm.get("commit_meta"):
+            commits.append({"commit_meta": bm["commit_meta"]})
+            continue
+        if blk is None:
+            raise RuntimeError("分块数据不完整（第 %d 块）" % (i + 1))
+        url = "%s/upload_block_chunk?chunk_pos=0&&file_meta=%s&block_meta=%s" % (
+            node, kss.get("file_meta"), bm.get("block_meta"))
+        last = None
+        for attempt in range(3):
+            try:
+                src = blk["enc"]
+                if isinstance(src, str):
+                    with open(src, "rb") as fh:
+                        payload = fh.read()
+                else:
+                    payload = src
+                r = requests.post(url, data=payload, timeout=600,
+                                  headers={"Content-Type": "application/octet-stream"})
+                j = r.json()
+                if j.get("commit_meta"):
+                    commits.append({"commit_meta": j["commit_meta"]})
+                    last = None
+                    break
+                last = RuntimeError("第 %d 块上传失败：%s"
+                                    % (i + 1, j.get("reason") or j.get("description")))
+            except Exception as e:
+                last = e
+            if attempt < 2:
+                time.sleep(1.5 * (attempt + 1))
+        if last:
+            raise last
+        if job is not None:
+            job["bytes"] = min(job["total"], job["bytes"] + blk["size"])
+            job["phase"] = "上传 %d/%d 块" % (i + 1, len(metas))
+    return commits
 
 
 THUMB_SIZES = (270, 1080)          # 小图 / 大图，官方 SDK 固定这两档
@@ -3774,39 +3887,7 @@ def _user_id():
     return _UID[0]
 
 
-def _upload_blocks(kss, blocks, job=None):
-    """逐块 POST 到 node_urls[0]，返回 commit_metas。已存在的块直接复用。"""
-    node = (kss.get("node_urls") or [""])[0]
-    metas = kss.get("block_metas") or []
-    commits = []
-    for i, bm in enumerate(metas):
-        if bm.get("is_existed") == 1 and bm.get("commit_meta"):
-            commits.append({"commit_meta": bm["commit_meta"]})
-            continue
-        url = "%s/upload_block_chunk?chunk_pos=0&&file_meta=%s&block_meta=%s" % (
-            node, kss.get("file_meta"), bm.get("block_meta"))
-        last = None
-        for attempt in range(3):
-            try:
-                r = requests.post(url, data=blocks[i]["enc"], timeout=600,
-                                  headers={"Content-Type": "application/octet-stream"})
-                j = r.json()
-                if j.get("commit_meta"):
-                    commits.append({"commit_meta": j["commit_meta"]})
-                    last = None
-                    break
-                last = RuntimeError("第 %d 块上传失败：%s"
-                                    % (i + 1, j.get("reason") or j.get("description")))
-            except Exception as e:
-                last = e
-            if attempt < 2:
-                time.sleep(1.5 * (attempt + 1))
-        if last:
-            raise last
-        if job is not None:
-            job["bytes"] = min(job["total"], job["bytes"] + blocks[i]["size"])
-            job["phase"] = "上传 %d/%d 块" % (i + 1, len(metas))
-    return commits
+
 
 
 def _image_size(path):
@@ -3828,8 +3909,8 @@ def gallery_upload(path, album_id, job=None, shown_name=None):
     size = os.path.getsize(path)
     if not is_video and size > 100 * 1024 * 1024:
         raise RuntimeError("单张图片不能超过 100MB")
-    if size > 4 * 1024 * 1024 * 1024:
-        raise RuntimeError("单个文件不能超过 4GB")
+    if size > safety.MAX_UPLOAD:
+        raise safety.UploadTooLarge("单个文件不能超过 4GB")
     gid = str(album_id or "1")
     if gid == "1000" and is_video:
         raise RuntimeError("私密相册不支持上传视频")
@@ -3843,97 +3924,92 @@ def gallery_upload(path, album_id, job=None, shown_name=None):
         job["total"] = size
         job["bytes"] = 0
 
-    pack = _prep_encrypted(path, APPKEYS) if APPKEYS else None
-    content = {"type": "video" if is_video else "image", "groupId": gid,
-               "mimeType": mime, "fileName": name, "title": title,
-               "sha1": pack["sha1"] if pack else None, "size": size,
-               "dateTaken": int(st.st_mtime * 1000),
-               "dateModified": int(st.st_mtime * 1000)}
-    if pack:
-        wh = None if is_video else _image_size(path)
-        if wh:
-            content["exifInfo"] = {"imageWidth": wh[0], "imageLength": wh[1],
-                                   "orientation": 1}
-        form = {"data": json.dumps({
-            "content": content,
-            "block_infos": [{k: b[k] for k in
-                             ("sha1", "md5", "encryptedSha1", "size")}
-                            for b in pack["blocks"]]}),
-            "withThumbnail": "false",
-            "encryptInfo": json.dumps(pack["info"]),
-            "isClientUploadThumbnail": "true"}
-    else:
-        # 没有 appKey（没开加密的老账号）：让服务端自己生成缩略图
-        content.pop("sha1")
-        h = hashlib.sha1()
-        with open(path, "rb") as f:
-            for chunk in iter(lambda: f.read(UP_BLOCK), b""):
-                h.update(chunk)
-        content["sha1"] = h.hexdigest()
-        form = {"data": json.dumps({"content": content, "block_infos": []}),
-                "withThumbnail": "true"}
+    pack = _spool_encrypted(path, APPKEYS, job) if APPKEYS else None
+    try:
+        content = {"type": "video" if is_video else "image", "groupId": gid,
+                   "mimeType": mime, "fileName": name, "title": title,
+                   "sha1": pack["sha1"] if pack else None, "size": size,
+                   "dateTaken": int(st.st_mtime * 1000),
+                   "dateModified": int(st.st_mtime * 1000)}
+        if pack:
+            wh = None if is_video else _image_size(path)
+            if wh:
+                content["exifInfo"] = {"imageWidth": wh[0], "imageLength": wh[1],
+                                       "orientation": 1}
+            form = {"data": json.dumps({
+                "content": content,
+                "block_infos": [{k: b[k] for k in
+                                 ("sha1", "md5", "encryptedSha1", "size")}
+                                for b in pack["metas"]]}),
+                "withThumbnail": "false",
+                "encryptInfo": json.dumps(pack["info"]),
+                "isClientUploadThumbnail": "true"}
+        else:
+            # 没有 appKey（没开加密的老账号）：让服务端自己生成缩略图
+            content.pop("sha1")
+            h = hashlib.sha1()
+            with open(path, "rb") as f:
+                for chunk in iter(lambda: f.read(UP_BLOCK), b""):
+                    h.update(chunk)
+            content["sha1"] = h.hexdigest()
+            form = {"data": json.dumps({"content": content, "block_infos": []}),
+                    "withThumbnail": "true"}
 
-    res = api_post_form("/gallery/user/full", form)
-    if res.get("result") != "ok":
-        raise RuntimeError(res.get("reason") or res.get("description") or "创建上传失败")
-    d = res.get("data") or {}
-    kss = d.get("kss") or {}
-    fid = str((d.get("content") or {}).get("id") or "")
-    if not fid:
-        raise RuntimeError("服务端没有返回文件 id")
+        res = api_post_form("/gallery/user/full", form)
+        if res.get("result") != "ok":
+            raise RuntimeError(res.get("reason") or res.get("description") or "创建上传失败")
+        d = res.get("data") or {}
+        kss = d.get("kss") or {}
+        fid = str((d.get("content") or {}).get("id") or "")
+        if not fid:
+            raise RuntimeError("服务端没有返回文件 id")
 
-    # 同一张图已经在云端（sha1 相同）时，服务端只回 fileExists、不给 kss，
-    # 这时不需要传分块也不用提交，直接复用已有那条记录（官方客户端同样处理）。
-    if d.get("fileExists") or not kss:
+        # 同一张图已经在云端（sha1 相同）时，服务端只回 fileExists、不给 kss，
+        # 这时不需要传分块也不用提交，直接复用已有那条记录（官方客户端同样处理）。
+        if d.get("fileExists") or not kss:
+            if pack and not is_video:
+                try:
+                    _upload_thumbs(fid, path, pack["sha1"], pack["info"],
+                                   (d.get("content") or {}).get("thumbStatus"), job)
+                except Exception as e:
+                    print("[缩略图] 上传失败：%s" % e)
+            if job is not None:
+                job["phase"] = "已存在，直接复用"
+            return fid
+
+        if pack:
+            if job is not None:
+                job["phase"] = "上传分块"
+            commits = _upload_blocks(kss, pack["metas"], job)
+        else:
+            commits = _upload_blocks(kss, _iter_plain_blocks(path), job)
+
+        kss = dict(kss)
+        kss["commit_metas"] = commits
+        r2 = api_post_form("/gallery/user/full/%s/storage" % fid,
+                           {"data": json.dumps({"kss": kss})})
+        if r2.get("result") != "ok":
+            raise RuntimeError(r2.get("reason") or r2.get("description") or "提交上传失败")
+
+        # 缩略图：加密相册必须由客户端算好再传，否则服务端只给一张空白占位，
+        # 复制/移动到别的相簿还会被拒绝（50096 缩略图上传未完成）。
         if pack and not is_video:
             try:
                 _upload_thumbs(fid, path, pack["sha1"], pack["info"],
                                (d.get("content") or {}).get("thumbStatus"), job)
             except Exception as e:
                 print("[缩略图] 上传失败：%s" % e)
-        if job is not None:
-            job["phase"] = "已存在，直接复用"
         return fid
-
-    if pack:
-        if job is not None:
-            job["phase"] = "上传分块"
-        commits = _upload_blocks(kss, pack["blocks"], job)
-    else:
-        # 明文：逐块读原文件直接上传
-        blocks = []
-        with open(path, "rb") as f:
-            while True:
-                raw = f.read(UP_BLOCK)
-                if not raw:
-                    break
-                blocks.append({"enc": raw, "size": len(raw)})
-        commits = _upload_blocks(kss, blocks, job)
-
-    kss = dict(kss)
-    kss["commit_metas"] = commits
-    r2 = api_post_form("/gallery/user/full/%s/storage" % fid,
-                       {"data": json.dumps({"kss": kss})})
-    if r2.get("result") != "ok":
-        raise RuntimeError(r2.get("reason") or r2.get("description") or "提交上传失败")
-
-    # 缩略图：加密相册必须由客户端算好再传，否则服务端只给一张空白占位，
-    # 复制/移动到别的相簿还会被拒绝（50096 缩略图上传未完成）。
-    if pack and not is_video:
-        try:
-            _upload_thumbs(fid, path, pack["sha1"], pack["info"],
-                           (d.get("content") or {}).get("thumbStatus"), job)
-        except Exception as e:
-            # 缩略图失败不该让整次上传算失败，照片本身已经在云端了
-            print("[缩略图] 上传失败：%s" % e)
-    return fid
+    finally:
+        if pack:
+            shutil.rmtree(pack["spool"], ignore_errors=True)
 
 
 def drive_upload(path, parent_id, job=None, shown_name=None):
     """上传任意文件到云盘（端到端加密）。"""
     size = os.path.getsize(path)
-    if size > 4 * 1024 * 1024 * 1024:
-        raise RuntimeError("单个文件不能超过 4GB")
+    if size > safety.MAX_UPLOAD:
+        raise safety.UploadTooLarge("单个文件不能超过 4GB")
     st = os.stat(path)
     name = sanitize(shown_name, "upload.bin") if shown_name else os.path.basename(path)
     if job is not None:
@@ -3941,34 +4017,37 @@ def drive_upload(path, parent_id, job=None, shown_name=None):
         job["total"] = size
         job["bytes"] = 0
 
-    pack = _prep_encrypted(path, NOTE_APPKEYS or APPKEYS)
-    content = {"fileName": name, "size": size, "sha1": pack["sha1"],
-               "mimeType": mime_of(path), "channel": "PC",
-               "parentId": str(parent_id or "0"), "recordId": "0",
-               "localCreateTime": int(st.st_ctime * 1000),
-               "localModifyTime": int(st.st_mtime * 1000)}
-    kss_in = {"block_infos": [{k: b[k] for k in
-                               ("sha1", "md5", "encryptedSha1", "size")}
-                              for b in pack["blocks"]]}
-    res = api_post_form("/drive/v2/user/files/create", {
-        "data": json.dumps(content), "kss": json.dumps(kss_in),
-        "recordId": "0", "encryptInfo": json.dumps(pack["info"]),
-        "isClientUploadThumbnail": "false"})
-    if res.get("result") != "ok":
-        raise RuntimeError(res.get("reason") or res.get("description") or "创建上传失败")
-    d = res.get("data") or {}
-    kss = d.get("kss") or {}
-    if job is not None:
-        job["phase"] = "上传分块"
-    commits = _upload_blocks(kss, pack["blocks"], job)
-    r2 = api_post_form("/drive/v2/user/files/commit", {
-        "uploadId": d.get("uploadId"), "file_meta": kss.get("file_meta"),
-        "commit_metas": json.dumps(commits), "parentId": str(parent_id or "0"),
-        "encryptInfo": json.dumps(pack["info"]),
-        "isClientUploadThumbnail": "false"})
-    if r2.get("result") != "ok":
-        raise RuntimeError(r2.get("reason") or r2.get("description") or "提交上传失败")
-    return str((r2.get("data") or {}).get("id") or "")
+    pack = _spool_encrypted(path, NOTE_APPKEYS or APPKEYS, job)
+    try:
+        content = {"fileName": name, "size": size, "sha1": pack["sha1"],
+                   "mimeType": mime_of(path), "channel": "PC",
+                   "parentId": str(parent_id or "0"), "recordId": "0",
+                   "localCreateTime": int(st.st_ctime * 1000),
+                   "localModifyTime": int(st.st_mtime * 1000)}
+        kss_in = {"block_infos": [{k: b[k] for k in
+                                   ("sha1", "md5", "encryptedSha1", "size")}
+                                  for b in pack["metas"]]}
+        res = api_post_form("/drive/v2/user/files/create", {
+            "data": json.dumps(content), "kss": json.dumps(kss_in),
+            "recordId": "0", "encryptInfo": json.dumps(pack["info"]),
+            "isClientUploadThumbnail": "false"})
+        if res.get("result") != "ok":
+            raise RuntimeError(res.get("reason") or res.get("description") or "创建上传失败")
+        d = res.get("data") or {}
+        kss = d.get("kss") or {}
+        if job is not None:
+            job["phase"] = "上传分块"
+        commits = _upload_blocks(kss, pack["metas"], job)
+        r2 = api_post_form("/drive/v2/user/files/commit", {
+            "uploadId": d.get("uploadId"), "file_meta": kss.get("file_meta"),
+            "commit_metas": json.dumps(commits), "parentId": str(parent_id or "0"),
+            "encryptInfo": json.dumps(pack["info"]),
+            "isClientUploadThumbnail": "false"})
+        if r2.get("result") != "ok":
+            raise RuntimeError(r2.get("reason") or r2.get("description") or "提交上传失败")
+        return str((r2.get("data") or {}).get("id") or "")
+    finally:
+        shutil.rmtree(pack["spool"], ignore_errors=True)
 
 
 def _upload_worker(jid):
@@ -4019,6 +4098,8 @@ def upload_start(kind, paths, target, names=None):
         if not p or not os.path.isfile(p):
             continue
         shown = names[i] if i < len(names) and names[i] else os.path.basename(p)
+        if os.path.getsize(p) > safety.MAX_UPLOAD:
+            raise safety.UploadTooLarge("%s 超过 4GB 上限" % shown)
         files.append({"path": p, "name": shown,
                       "size": os.path.getsize(p), "state": "wait", "error": ""})
     if not files:
@@ -4043,6 +4124,7 @@ def upload_receive(kind, target, name, stream, length):
     os.makedirs(UP_TMP, exist_ok=True)
     tmp = os.path.join(UP_TMP, "%s_%s" % (uuid.uuid4().hex[:8], name))
     left = int(length or 0)
+    safety.check_upload(left, shutil.disk_usage(UP_TMP).free)
     with open(tmp, "wb") as f:
         while left > 0:
             chunk = stream.read(min(262144, left))
@@ -4050,6 +4132,12 @@ def upload_receive(kind, target, name, stream, length):
                 break
             f.write(chunk)
             left -= len(chunk)
+    if left > 0:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise RuntimeError("上传中断，还差 %d 字节" % left)
     if os.path.getsize(tmp) == 0:
         os.unlink(tmp)
         raise RuntimeError("收到的文件是空的")
@@ -4132,8 +4220,7 @@ def start_album_delete(group_id):
 
 def _album_delete_worker(jid, ids):
     job = ALBUM_DEL_JOBS[jid]
-    old_bulk = BULK_SCAN[0]
-    BULK_SCAN[0] = True          # 批量删时不每张都落盘（几百次 fsync 会拖到几分钟）
+    bulk_begin()                 # 批量删时不每张都落盘（几百次 fsync 会拖到几分钟）
     try:
         all_items = []
         for aid in ids:
@@ -4166,8 +4253,8 @@ def _album_delete_worker(jid, ids):
             if i % 20 == 0:
                 try:
                     save_session(S, merge=True)
-                except Exception:
-                    pass
+                except Exception as e:
+                    print("[相册] 批量删除中落盘失败：%s" % e)
         ok = 0
         for aid in ids:
             try:
@@ -4182,11 +4269,11 @@ def _album_delete_worker(jid, ids):
         job["state"] = "error"
         job["err"] = str(e)
     finally:
-        BULK_SCAN[0] = old_bulk
+        bulk_end()
         try:
             save_session(S, merge=True)
-        except Exception:
-            pass
+        except Exception as e:
+            print("[相册] 批量删除结束后落盘失败：%s" % e)
 
 
 def photo_delete(ids):
@@ -4442,40 +4529,78 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy", CSP)
         self.end_headers()
         self.wfile.write(body)
 
     def _json(self, obj, code=200):
         self._send(code, json.dumps(obj, ensure_ascii=False))
 
+    def _host_ok(self):
+        """只接受本机回环 Host，挡住 DNS rebinding（恶意域名解析到 127.0.0.1）。"""
+        try:
+            port = self.server.server_address[1]
+        except Exception:
+            return True
+        host = (self.headers.get("Host") or "").strip().lower()
+        return host in ("127.0.0.1:%d" % port, "localhost:%d" % port,
+                        "[::1]:%d" % port)
+
+    def _cookie_token(self):
+        raw = self.headers.get("Cookie") or ""
+        for part in raw.split(";"):
+            k, _, v = part.strip().partition("=")
+            if k == "miyun_tk":
+                return v
+        return ""
+
+    def _authorized(self):
+        tk = self.headers.get("X-Api-Token") or self._cookie_token()
+        return bool(tk) and secrets.compare_digest(tk, API_TOKEN)
+
+    def _send_index(self):
+        p = os.path.join(UI_DIR, "index.html")
+        with open(p, "rb") as f:
+            body = f.read()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Set-Cookie",
+                         "miyun_tk=%s; Path=/; SameSite=Strict; HttpOnly" % API_TOKEN)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy", CSP)
+        self.end_headers()
+        self.wfile.write(body)
+
     def _send_file(self, path, ctype):
         """带 Range 支持地发本地文件：<video> 才能拖动进度条。"""
-        size = os.path.getsize(path)
-        start, end = 0, size - 1
-        code = 200
-        rng = self.headers.get("Range") or ""
-        if rng.startswith("bytes="):
-            try:
-                a, _, b = rng[6:].partition("-")
-                if a:
-                    start = int(a)
-                if b:
-                    end = min(size - 1, int(b))
-                if start >= size:
-                    self.send_response(416)
-                    self.send_header("Content-Range", "bytes */%d" % size)
-                    self.end_headers()
-                    return
-                code = 206
-            except Exception:
-                start, end, code = 0, size - 1, 200
+        try:
+            size = os.path.getsize(path)
+        except OSError:
+            return self._send(404, b"", "text/plain")
+        if size <= 0:
+            return self._send(404, b"", "text/plain")
+        r = safety.parse_range(self.headers.get("Range") or "", size)
+        if r is None:
+            self.send_response(416)
+            self.send_header("Content-Range", "bytes */%d" % size)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        start, end, partial = r
         length = max(0, end - start + 1)
+        code = 206 if partial else 200
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Accept-Ranges", "bytes")
         self.send_header("Content-Length", str(length))
         self.send_header("Cache-Control", "max-age=3600")
-        if code == 206:
+        self.send_header("X-Content-Type-Options", "nosniff")
+        if partial:
             self.send_header("Content-Range", "bytes %d-%d/%d" % (start, end, size))
         self.end_headers()
         try:
@@ -4491,31 +4616,33 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             pass
 
+
     def do_GET(self):
         u = urlparse(self.path)
         q = {k: v[0] for k, v in parse_qs(u.query).items()}
         try:
+            if not self._host_ok():
+                return self._json({"error": "bad host"}, 403)
             if u.path in ("/", "/index.html"):
-                p = os.path.join(UI_DIR, "index.html")
-                with open(p, "rb") as f:
-                    self._send(200, f.read(), "text/html; charset=utf-8")
-                return
+                return self._send_index()
             # 静态资源（vendor 里的开源库、图标等）：不鉴权，直接取自 ui 目录
             if u.path.startswith("/vendor/") or u.path.rsplit(".", 1)[-1] in (
                     "css", "js", "svg", "png", "woff2", "map"):
-                rel = u.path.lstrip("/").replace("..", "")
-                p = os.path.join(UI_DIR, rel)
-                if os.path.isfile(p):
-                    ext = rel.rsplit(".", 1)[-1].lower()
+                p = safety.safe_static_path(UI_DIR, u.path)
+                if p:
+                    ext = p.rsplit(".", 1)[-1].lower()
                     ct = {"css": "text/css; charset=utf-8",
                           "js": "text/javascript; charset=utf-8",
                           "svg": "image/svg+xml", "png": "image/png",
                           "woff2": "font/woff2"}.get(ext, "application/octet-stream")
                     return self._send_file(p, ct)
                 return self._send(404, b"", "text/plain")
+            if u.path.startswith("/api/") and not self._authorized():
+                return self._json({"error": "unauthorized"}, 401)
             if u.path == "/api/status":
                 return self._json({"login": AUTH["ok"], "qr": QR["state"],
                                    "err": QR["err"],
+                                   "device_login": HAS_WEBVIEW,
                                    "login_state": LOGIN["state"],
                                    "step": LOGIN["step"],
                                    "detail": LOGIN["detail"],
@@ -4716,6 +4843,10 @@ class Handler(BaseHTTPRequestHandler):
         u = urlparse(self.path)
         q = {k: v[0] for k, v in parse_qs(u.query).items()}
         try:
+            if not self._host_ok():
+                return self._json({"error": "bad host"}, 403)
+            if not self._authorized():
+                return self._json({"error": "unauthorized"}, 401)
             if not AUTH["ok"]:
                 return self._json({"error": "login"}, 401)
             if u.path != "/api/upload_raw":
@@ -4728,12 +4859,31 @@ class Handler(BaseHTTPRequestHandler):
         except NeedLogin:
             AUTH["ok"] = False
             return self._json({"error": "login"}, 401)
+        except safety.UploadTooLarge as e:
+            return self._json({"error": "too_large", "msg": str(e)}, 413)
+        except safety.NoSpace as e:
+            return self._json({"error": "no_space", "msg": str(e)}, 507)
+        except RuntimeError as e:
+            return self._json({"error": "upload_failed", "msg": str(e)}, 400)
+        except ValueError as e:
+            return self._json({"error": "bad_request", "msg": str(e)}, 400)
         except Exception as e:
             return self._json({"error": type(e).__name__, "msg": str(e)}, 500)
 
     def do_POST(self):
         u = urlparse(self.path)
-        n = int(self.headers.get("Content-Length") or 0)
+        if not self._host_ok():
+            return self._json({"error": "bad host"}, 403)
+        # 鉴权与体积检查必须在读 body 之前：否则同机进程可用一个超大
+        # Content-Length 让服务端先把整段内容读进内存，形成无票 DoS。
+        if u.path.startswith("/api/") and not self._authorized():
+            return self._json({"error": "unauthorized"}, 401)
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            return self._json({"error": "bad_request", "msg": "Content-Length 无效"}, 400)
+        if n < 0 or n > MAX_JSON_BODY:
+            return self._json({"error": "too_large", "msg": "请求体超过 8MB 上限"}, 413)
         try:
             body = json.loads(self.rfile.read(n) or b"{}")
         except Exception:
@@ -4744,7 +4894,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"ok": True})
             if u.path == "/api/device_login":
                 # 设备验证登录：弹一个内嵌窗口，让用户在小米官方页面输密码
-                return self._json(device_login_start())
+                try:
+                    return self._json(device_login_start())
+                except RuntimeError as e:
+                    return self._json({"ok": False, "error": str(e),
+                                       "code": "no_webview"}, 501)
             if u.path == "/api/relogin":
                 # 界面上的「重新登录」：先自己取票，取不到再弹二维码。
                 # ensure_login 内部有单例闸，重复调用会立刻返回，不会叠出多个客户端窗口。
@@ -4890,7 +5044,8 @@ class Handler(BaseHTTPRequestHandler):
                                               bool(body.get("done"))))
             if u.path == "/api/todo_update":
                 return self._json(todo_update(body.get("id"), body.get("title"),
-                                              body.get("subs") or []))
+                                              body.get("subs") or [],
+                                              body.get("done")))
             if u.path == "/api/todo_delete":
                 return self._json(todo_delete(body.get("id")))
             if u.path == "/api/record_delete":
@@ -4906,6 +5061,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"error": "strongauth", "path": str(e)}, 403)
         except NeedLogin:
             return self._json({"error": "login"}, 401)
+        except safety.UploadTooLarge as e:
+            return self._json({"error": "too_large", "msg": str(e)}, 413)
+        except safety.NoSpace as e:
+            return self._json({"error": "no_space", "msg": str(e)}, 507)
         except Exception as e:
             return self._json({"error": type(e).__name__, "msg": str(e)}, 500)
 
@@ -5625,6 +5784,16 @@ def _log_geo(win, tag=""):
         print("[geo] 失败 %s %s" % (type(e).__name__, e))
 
 
+def _cache_gc_loop():
+    """常驻程序也要按上限回收：只在启动清一次，跑久了照样能堆满。"""
+    while True:
+        time.sleep(600)
+        try:
+            cache_gc.gc_in_background(CACHE_DIR, cache_limit_bytes())
+        except Exception as e:
+            print("[缓存] 周期清理失败：%s %s" % (type(e).__name__, e))
+
+
 def main():
     global WV_CDP_PORT
     # WPF 壳模式：只起本地服务，不开窗（窗口由 C# 壳负责）。
@@ -5688,6 +5857,7 @@ def main():
     threading.Thread(target=_keepalive_loop, daemon=True).start()
     threading.Thread(target=_prewarm_timeline, daemon=True).start()
     threading.Thread(target=_prewarm_todos, daemon=True).start()
+    threading.Thread(target=_cache_gc_loop, daemon=True).start()
 
     if headless:
         # 壳模式：服务已经起来了，剩下的交给 C# 壳，这里不进 webview 循环

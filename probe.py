@@ -51,7 +51,7 @@ SEP = "&&&START&&&"
 def read_local_auth():
     """从客户端本地库读出 userId / passToken。只读，读完即删临时副本。"""
     if not os.path.exists(COOKIE_DB):
-        raise SystemExit("找不到客户端 cookie 库：%s" % COOKIE_DB)
+        raise RuntimeError("找不到客户端 cookie 库：%s" % COOKIE_DB)
     tmp = os.path.join(tempfile.gettempdir(), "_probe_ck.db")
     shutil.copy2(COOKIE_DB, tmp)
     try:
@@ -66,7 +66,7 @@ def read_local_auth():
     user_id = jar.get((".account.xiaomi.com", "userId"))
     pass_token = jar.get((".account.xiaomi.com", "passToken"))
     if not user_id or not pass_token:
-        raise SystemExit("本地 cookie 库里没有 userId / passToken，客户端可能未登录")
+        raise RuntimeError("本地 cookie 库里没有 userId / passToken，客户端可能未登录")
     return user_id, pass_token, jar
 
 
@@ -89,12 +89,12 @@ def service_login(session, user_id, pass_token):
                                "user": user_id, "_json": "true"}, timeout=20)
         j = json.loads(r.text.split(SEP)[-1])
     if j.get("code") != 0:
-        raise SystemExit("静默登录失败 code=%s desc=%s" % (j.get("code"), j.get("desc")))
+        raise RuntimeError("静默登录失败 code=%s desc=%s" % (j.get("code"), j.get("desc")))
     # STS 直连会被 401 拒；走 silentLogin，由它完成换票并下发 serviceToken
     session.get("https://i.mi.com/silentLogin", timeout=20)
     token = get_cookie(session, "serviceToken")
     if not token:
-        raise SystemExit("登录成功但没拿到 serviceToken")
+        raise RuntimeError("登录成功但没拿到 serviceToken")
     return token
 
 
@@ -109,12 +109,12 @@ def qr_login(session):
                             "_locale": "zh_CN", "_dc": dc}, timeout=20)
     j = json.loads(r.text.replace(SEP, ""))
     if j.get("code") != 0 or not j.get("qr"):
-        raise SystemExit("取二维码失败：%s" % j.get("description"))
+        raise RuntimeError("取二维码失败：%s" % j.get("description"))
 
     qr_path = os.path.join(_HERE, "login_qr.png")
     img = session.get(j["qr"], timeout=20)
     if not img.content.startswith(b"\x89PNG"):
-        raise SystemExit("二维码图片下载失败")
+        raise RuntimeError("二维码图片下载失败")
     with open(qr_path, "wb") as f:
         f.write(img.content)
     print("  二维码已保存：%s" % qr_path)
@@ -140,14 +140,14 @@ def qr_login(session):
             break
         code = lj.get("code")
         if code not in (0, None):
-            raise SystemExit("扫码登录返回异常 code=%s desc=%s" % (code, lj.get("desc")))
+            raise RuntimeError("扫码登录返回异常 code=%s desc=%s" % (code, lj.get("desc")))
     else:
-        raise SystemExit("扫码超时，请重跑一次")
+        raise RuntimeError("扫码超时，请重跑一次")
 
     session.get("https://i.mi.com/silentLogin", timeout=20)
     token = get_cookie(session, "serviceToken")
     if not token:
-        raise SystemExit("扫码成功但没拿到 serviceToken")
+        raise RuntimeError("扫码成功但没拿到 serviceToken")
     print("  扫码登录：成功")
     return token
 
@@ -501,7 +501,7 @@ class Cloud:
         try:
             return r.json()
         except Exception:
-            raise SystemExit("GET %s 返回非 JSON（HTTP %s）" % (path, r.status_code))
+            raise RuntimeError("GET %s 返回非 JSON（HTTP %s）" % (path, r.status_code))
 
     def post(self, path, data):
         r = self.s.post(API + path,
@@ -510,7 +510,7 @@ class Cloud:
         try:
             return r.json()
         except Exception:
-            raise SystemExit("POST %s 返回非 JSON（HTTP %s）" % (path, r.status_code))
+            raise RuntimeError("POST %s 返回非 JSON（HTTP %s）" % (path, r.status_code))
 
 
 def _album_name(a):

@@ -1,10 +1,8 @@
 @echo off
-rem Shell starts the backend with: backend.cmd <port> <data dir>
-rem Default: python\pythonw.exe next to this file, app.py next to this file.
-rem Point PY / APP anywhere if your layout differs.
+rem Shell calls: backend.cmd <port> <data dir>
 setlocal
 set "PYTHONIOENCODING=utf-8"
-set "PY=%~dp0python\pythonw.exe"
-if not exist "%PY%" set "PY=python"
-set "APP=%~dp0app.py"
-"%PY%" "%APP%" --headless --port %1 --data-dir %2 1>"%~dp0backend.log" 2>&1
+cd /d "%~dp0"
+rem 日志超过 10MB 先转存一份，避免 backend.log 无限长
+if exist "%~dp0backend.log" for %%A in ("%~dp0backend.log") do if %%~zA GTR 10485760 move /y "%~dp0backend.log" "%~dp0backend.old.log" >nul
+"%~dp0python\pythonw.exe" "%~dp0app.py" --headless --port %1 --data-dir %2 1>"%~dp0backend.log" 2>&1

@@ -28,6 +28,52 @@ import time
 CACHE_LIMIT = 3 * 1024 * 1024 * 1024        # 3 GB
 CACHE_LOW = int(CACHE_LIMIT * 0.8)          # 一次清到 80%，避免频繁触发
 
+# 单目录配额：防止「原图/视频」把总量吃光后把缩略图全淘汰，界面反而变慢。
+DIR_LIMITS = {
+    "thumbs": 2 * 1024 ** 3,
+    "full": 8 * 1024 ** 3,
+    "video": 8 * 1024 ** 3,
+    "rec_audio": 1 * 1024 ** 3,
+    "noteimg": 2 * 1024 ** 3,
+    "drive": 8 * 1024 ** 3,
+}
+
+
+def _dir_files(d):
+    out = []
+    if not os.path.isdir(d):
+        return out
+    for root, _dirs, files in os.walk(d):
+        for fn in files:
+            fp = os.path.join(root, fn)
+            try:
+                st = os.stat(fp)
+            except OSError:
+                continue
+            out.append((max(st.st_atime, st.st_mtime), st.st_size, fp))
+    return out
+
+
+def _purge_one_dir(d, cap):
+    """把一个目录压到 cap 的 80% 以下，返回 (释放, 删除数)。"""
+    entries = _dir_files(d)
+    total = sum(e[1] for e in entries)
+    if total <= cap:
+        return 0, 0
+    low = int(cap * 0.8)
+    entries.sort(key=lambda x: x[0])
+    freed = removed = 0
+    for _ts, size, fp in entries:
+        if total - freed <= low:
+            break
+        try:
+            os.remove(fp)
+            freed += size
+            removed += 1
+        except OSError:
+            pass
+    return freed, removed
+
 # 参与 LRU 的子目录（cache/ 下面）。up_tmp 是上传中转，由上传流程自己删。
 LRU_DIRS = ("thumbs", "full", "video", "noteimg", "rec_audio", "drive")
 
@@ -133,6 +179,11 @@ def purge_lru(cache_dir, limit=None, low=None):
                 removed += 1
             except OSError:
                 pass
+        # 再按单目录配额收一遍：某个目录独大时，全局 LRU 未必压得住。
+        for name, cap in DIR_LIMITS.items():
+            f2, n2 = _purge_one_dir(os.path.join(cache_dir, name), cap)
+            freed += f2
+            removed += n2
         return freed, removed
 
 
