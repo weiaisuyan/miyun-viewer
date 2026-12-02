@@ -4788,9 +4788,10 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(img)
                 return
             if u.path == "/api/records":
-                return self._json({"records": record_page(int(q.get("offset", 0)),
-                                                          int(q.get("limit", 100)),
-                                                          q.get("refresh") == "1")})
+                items = record_page(int(q.get("offset", 0)), int(q.get("limit", 100)),
+                                    q.get("refresh") == "1")
+                # at = 这份录音列表是什么时候从云端拉的（前端标题后面显示「更新于」）
+                return self._json({"records": items, "at": REC_CACHE.get("at") or 0})
             if u.path == "/api/record_url":
                 return self._json({"url": record_url(q["id"])})
             if u.path == "/api/record_prepare":

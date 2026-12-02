@@ -208,6 +208,19 @@ header h1{font-size:var(--fs-3);margin:0;font-weight:600;letter-spacing:-.01em;w
 header .sub{color:var(--fg-3);font-size:var(--fs-2);margin-left:0;white-space:nowrap;overflow:hidden;
   text-overflow:ellipsis;max-width:42vw}
 header .htitle{display:flex;align-items:baseline;gap:var(--sp-4);min-width:0}
+/* 数据新鲜度提示：待办 / 笔记 / 录音 标题后的「更新于 / 正在同步 / 同步失败」。
+   空闲态点一下＝立刻向云端刷新当前页，失败态点一下＝重试。 */
+header .sub .syncnote{display:inline-flex;align-items:center;gap:var(--sp-3);cursor:pointer;
+  color:var(--fg-4);font-size:var(--fs-1);padding:var(--sp-1) var(--sp-3);border-radius:var(--r-xs);
+  transition:color var(--dur-1) var(--ease),background var(--dur-1) var(--ease)}
+header .sub .syncnote:hover{color:var(--fg-2);background:var(--surface-2)}
+header .sub .syncnote .sd{width:5px;height:5px;border-radius:50%;background:currentColor;opacity:.6}
+header .sub .syncnote.syncing{cursor:default;color:var(--fg-4)}
+header .sub .syncnote.syncing:hover{background:none;color:var(--fg-4)}
+header .sub .syncnote.syncing .sd{animation:syncPulse 1s ease-in-out infinite}
+header .sub .syncnote.fail{color:var(--warn)}
+header .sub .syncnote.fail .sd{background:var(--warn);opacity:1}
+@keyframes syncPulse{0%,100%{opacity:.25}50%{opacity:1}}
 header .parent{color:var(--fg-3);font-size:var(--fs-2);white-space:nowrap;display:none}
 header .parent.on{display:inline}
 header .parent::after{content:"›";margin-left:var(--sp-4);color:var(--fg-4)}
@@ -3240,7 +3253,7 @@ function fallbackCopy(txt){
 
 let TAB='todo', sel=new Set();   // 默认打开代办
 const state={items:[],records:[],driveItems:[],notes:[],folders:[],albums:[],videoOnly:false,filling:false,
-             notesAt:0,noteReadAt:{},
+             notesAt:0,noteReadAt:{},recordsAt:0,
              layout:null,todos:null,todoView:null,canSel:false,selHint:'',
              // 云盘视图：list（列表）/ grid（网格）。记住上次的选择
              driveView: (()=>{ try{ return localStorage.getItem('driveView')||'list'; }
@@ -3549,6 +3562,35 @@ function setHead(title, sub='', parent){
     p.classList.remove('on');
     p.innerHTML = '';
   }
+}
+
+/* ── 数据新鲜度提示（待办 / 笔记 / 录音共用）─────────────────────────
+   这几个页都会「先用本地缓存秒开、再向云端核对」，所以要让人能看出
+   手上这份数据是什么时候的：
+     idle  「更新于 14:32」  点一下＝立刻强制刷新当前页
+     sync  「正在同步 …」
+     fail  「同步失败 · 点此重试」
+   相册页的 #sub 用来显示「N 项」，所以只在上面三个页面调用。 */
+function syncNote(kind, at, retry){
+  const el = $('#sub');
+  if(!el) return;
+  if(kind === 'sync'){
+    el.innerHTML = '<span class="syncnote syncing"><i class="sd"></i>正在同步 …</span>';
+    return;
+  }
+  if(kind === 'fail'){
+    el.innerHTML = '<span class="syncnote fail" title="点一下重试"><i class="sd"></i>同步失败 · 点此重试</span>';
+    const n = el.querySelector('.syncnote');
+    if(n) n.onclick = () => { if(typeof retry === 'function') retry(); };
+    return;
+  }
+  if(!at){ el.textContent = ''; return; }
+  const d = new Date(at * 1000);
+  const pad = n => String(n).padStart(2, '0');
+  const hm = pad(d.getHours()) + ':' + pad(d.getMinutes());
+  el.innerHTML = `<span class="syncnote" title="数据来自小米云端；点一下立刻重新核对">更新于 ${hm}</span>`;
+  const n = el.querySelector('.syncnote');
+  if(n) n.onclick = () => refreshTab();
 }
 /* 顶部按钮一律用 visibility 控制：位置固定，不会随页签增删而左右跳 */
 function showBtn(id, on, text, icon){
@@ -5687,6 +5729,7 @@ function applyNotesData(d, silent){
   const sc = box ? box.scrollTop : 0;
   drawNoteList(false);
   if(box) box.scrollTop = sc;
+  syncNote('idle', state.notesAt);        // 标题后标出这份列表是什么时候的
   if(silent){
     const cur = state.noteId;
     const hit = cur && state.notes.find(n => String(n.id) === String(cur));
@@ -5727,9 +5770,11 @@ async function renderNotes(opt){
      几十条，强制刷新也就两三百毫秒。 */
   const req = api('/api/notes?refresh=1');
   if(o.fresh || !warm){
+    if(!warm) syncNote('sync');
     try{ applyNotesData(await req); }
     catch(e){
       if(String(e.message) === 'auth') return;
+      syncNote('fail', 0, () => renderNotes({fresh:true}));
       const box = $('#noteList');
       if(box && !(state.notes && state.notes.length)) box.innerHTML = `<div class="empty">读取笔记失败</div>`;
     }
@@ -5737,7 +5782,9 @@ async function renderNotes(opt){
   }
   // 有缓存就不挡着：接口回来静默补上（这次带 refresh=1，拿到的就是云端最新）
   req.then(d => applyNotesData(d, true)).catch(e => {
-    if(String(e.message) !== 'auth') console.log('笔记后台刷新失败', e);
+    if(String(e.message) === 'auth') return;
+    console.log('笔记后台刷新失败', e);
+    if(TAB === 'note') syncNote('fail', 0, () => renderNotes({fresh:true}));
   });
 }
 
@@ -6651,10 +6698,12 @@ async function renderTodos(force){
     $('#content').innerHTML = `<div id="todoWrap"><div id="todoBody"></div><div id="todoPager"></div></div>`;
   }
   if(!has || force){
+    if(force) syncNote('sync');            // 手动刷新要等全量拉取，先告诉用户正在拉
     try{ const d = await api('/api/todos' + (force?'?refresh=1':'')); state.todos = d.todos || []; state.todosAt = d.at || 0; }
     catch(e){
       const m = String(e.message||'');
       if(m === 'strongauth'){
+        syncNote('idle', 0);          // 不能把「正在同步 …」留在错误页上
         // 待办在小米那边属于敏感服务：静默续期换来的票打不通，要重新扫码一次
         showLeft(false);
         c.innerHTML = `<div class="empty" style="padding:60px 20px">
@@ -6679,7 +6728,10 @@ async function renderTodos(force){
         if(b) b.onclick = () => relogin();
         return;
       }
-      if(m !== 'auth') c.innerHTML='<div class="empty">读取代办失败</div>';
+      if(m !== 'auth'){
+        syncNote('fail', 0, () => renderTodos(true));
+        c.innerHTML='<div class="empty">读取代办失败</div>';
+      }
       return;
     }
   }
@@ -6687,9 +6739,12 @@ async function renderTodos(force){
   if(TAB !== 'todo') return;
   drawTodoFilters();
   drawTodoList();
-  /* 有缓存就先画出来，然后立刻做一次增量同步（只拉 syncToken 之后的变化）。
-     在手机上新建/勾掉的代办，切回来一两百毫秒内就会补上，不用再点刷新。 */
-  if(has && !force) setTimeout(refreshTodosQuiet, 0);
+  /* 先标出这份数据是什么时候的，然后**不管是不是第一次进页面**都立刻做一次
+     增量同步（只拉 syncToken 之后的变化）。
+     以前这里是 if(has && !force)：首屏 has 还是 false，同步永远不会触发，
+     界面就一直挂着上一次会话的磁盘缓存，直到切页签或点刷新（2026-12-02 修）。 */
+  syncNote('idle', state.todosAt);
+  if(!force) setTimeout(refreshTodosQuiet, 0);
 }
 
 /* 拉一次代办最新数据：优先增量同步（syncToken），老缓存没有游标时才全量。
@@ -6718,14 +6773,17 @@ async function refreshTodosQuiet(){
   if($('#modal') && $('#modal').classList.contains('on')) return;
   const btn = $('#btnRefresh');
   if(btn) btn.classList.add('spin');
+  syncNote('sync');
   try{
     const d = await refreshTodoState(true);
-    if(!d) return;
-    if(TAB !== 'todo' || ($('#modal') && $('#modal').classList.contains('on'))) return;
+    if(!d){ syncNote('fail', 0, refreshTodosQuiet); return; }
+    if(TAB !== 'todo') return;
+    syncNote('idle', state.todosAt);
+    if($('#modal') && $('#modal').classList.contains('on')) return;
     drawTodoFilters();
     drawTodoList(true);
   }catch(e){
-    /* 静默失败：下次切页签还会再同步 */
+    if(TAB === 'todo') syncNote('fail', 0, refreshTodosQuiet);
   }finally{
     if(btn) btn.classList.remove('spin');
   }
@@ -7044,11 +7102,13 @@ async function renderRecords(force){
     state.loading = false; state.recForce = false;
     /* 上次的列表先顶上，后台再拉一次第一页：新录音（比如刚在手机上录的）
        切回来就能补出来，不用点刷新。 */
+    syncNote('idle', state.recordsAt);
     setTimeout(refreshRecordsQuiet, 0);
     return;
   }
   state.records=[]; state.off=0; state.ended=false; state.loading=false;
   state.recForce = true;          // 首次加载也强制要云端最新的第一页
+  syncNote('sync');
   $('#content').innerHTML = `<div class="subhead"><span id="recCount">全部录音</span></div>
     <div class="lists" id="recList"></div>`;
   attachInfinite(recordsMore);
@@ -7062,9 +7122,13 @@ async function refreshRecordsQuiet(){
   if((state.off || 0) > 100) return;          // 已加载多页，避免被第一页覆盖
   const btn = $('#btnRefresh');
   if(btn) btn.classList.add('spin');
+  syncNote('sync');
   try{
     const d = await api('/api/records?offset=0&limit=100&refresh=1');
-    if(TAB !== 'record' || sel.size) return;
+    if(TAB !== 'record') return;
+    state.recordsAt = d.at || state.recordsAt || 0;
+    syncNote('idle', state.recordsAt);
+    if(sel.size) return;
     const fresh = d.records || [];
     state.records = fresh.slice();
     state.off = fresh.length;
@@ -7077,7 +7141,7 @@ async function refreshRecordsQuiet(){
     if(rc) rc.textContent = `全部录音 · ${state.records.length} 条`;
     setSentinel(state.ended ? (fresh.length ? '已经到底了' : '没有录音') : '', false);
   }catch(e){
-    /* 静默失败：下次切回来还会补 */
+    if(TAB === 'record') syncNote('fail', 0, refreshRecordsQuiet);
   }finally{
     if(btn) btn.classList.remove('spin');
   }
@@ -7090,6 +7154,8 @@ async function recordsMore(){
   try{
     const d = await api(`/api/records?offset=${state.off}&limit=100${state.recForce?'&refresh=1':''}`);
     if(TAB !== 'record') return;       // 页签已经切走
+    if(d.at) state.recordsAt = d.at;
+    syncNote('idle', state.recordsAt);
     state.recForce = false;
     const records = d.records || [];
     state.off += records.length;
@@ -7102,7 +7168,10 @@ async function recordsMore(){
     if(rc) rc.textContent = `全部录音 · ${state.records.length} 条`;
     setSentinel(state.ended ? (state.records.length?'已经到底了':'没有录音') : '', false);
   }catch(e){
-    if(String(e.message)!=='auth') setSentinel('加载失败，滚到底部可重试', false);
+    if(String(e.message)!=='auth'){
+      setSentinel('加载失败，滚到底部可重试', false);
+      syncNote('fail', 0, recordsMore);
+    }
   }finally{
     state.loading = false;
     pump(recordsMore);

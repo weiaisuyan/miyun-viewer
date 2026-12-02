@@ -217,5 +217,41 @@ class TodoFetchEmptyPagesTest(unittest.TestCase):
         self.assertEqual(3, len(self.calls), "空页也必须继续翻到 hasMore=false")
 
 
+class FrontendFreshnessTest(unittest.TestCase):
+    """首屏数据新鲜度：带本地缓存的页面必须「先画缓存、再向云端核对」。
+
+    2026-12-02 的 bug：renderTodos 里 has 是在取数之前算的，首屏永远是 false，
+    于是 if(has && !force) 里的增量同步永不执行——界面挂着上次会话的磁盘缓存，
+    只有切页签 / 点刷新才会变。这里锁住这条约束，别再改回去。
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        with open(os.path.join(ROOT, "ui", "index.html"), "r", encoding="utf-8") as f:
+            cls.ui = f.read()
+
+    def test_todo_sync_after_first_paint(self):
+        self.assertIn("if(!force) setTimeout(refreshTodosQuiet, 0)", self.ui)
+        self.assertNotIn("if(has && !force) setTimeout(refreshTodosQuiet", self.ui)
+
+    def test_sync_note_visible(self):
+        # 三个带缓存的页面都要显示「更新于 / 同步中 / 失败重试」
+        self.assertIn("function syncNote(kind, at, retry)", self.ui)
+        for page in ("/api/todos", "/api/notes?refresh=1", "/api/records"):
+            self.assertIn(page, self.ui)
+        self.assertIn("syncNote('fail'", self.ui)
+
+    def test_notes_always_recheck(self):
+        self.assertIn("api('/api/notes?refresh=1')", self.ui)
+
+    def test_records_report_cache_time(self):
+        self.assertIn('REC_CACHE.get("at")', self.app_src())
+
+    @staticmethod
+    def app_src():
+        with open(os.path.join(ROOT, "app.py"), "r", encoding="utf-8") as f:
+            return f.read()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
