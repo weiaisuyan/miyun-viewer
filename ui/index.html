@@ -1176,19 +1176,19 @@ body:has(#modal.on) #toast,body:has(#bedit.on) #toast{bottom:12px}
     radial-gradient(820px 600px at -6% 104%, rgba(var(--rgb-tag-cyan),0.06), transparent 60%),
     radial-gradient(720px 520px at 46% 42%, rgba(var(--rgb-tag-violet),0.045), transparent 66%),
     var(--bg)}
-#ambient i{position:absolute;border-radius:50%;will-change:transform}
+/* 三团环境光只做静态明暗，不跑无限漂移动画（2026-12-04 性能修复）：
+   以前 .a1/.a2/.a3 各挂一个 108~150 秒的 transform 无限循环，肉眼几乎看不出
+   位移，却让整个窗口每帧都要重新合成；它压在 #side/header 的 backdrop-filter
+   毛玻璃下面，等于每帧逼浏览器把 24px 模糊重算一遍。实测 1920×1230 窗口下
+   GPU 进程占 0.4 核、3D 引擎 6%；4K 全屏时 GPU 3D 到 19%。去掉动画后同样的
+   静态画面 GPU 归零。位置/颜色/颗粒一律不变，只是不再漂移。 */
+#ambient i{position:absolute;border-radius:50%}
 #ambient .a1{width:640px;height:640px;right:-180px;top:-260px;
-  background:radial-gradient(circle,rgba(var(--rgb-accent-hover),0.14),transparent 68%);
-  animation:amb1 108s ease-in-out infinite alternate}
+  background:radial-gradient(circle,rgba(var(--rgb-accent-hover),0.14),transparent 68%)}
 #ambient .a2{width:560px;height:560px;left:-200px;bottom:-240px;
-  background:radial-gradient(circle,rgba(var(--rgb-tag-cyan),0.08),transparent 68%);
-  animation:amb2 132s ease-in-out infinite alternate}
+  background:radial-gradient(circle,rgba(var(--rgb-tag-cyan),0.08),transparent 68%)}
 #ambient .a3{width:480px;height:480px;left:40%;top:36%;
-  background:radial-gradient(circle,rgba(var(--rgb-tag-violet),0.07),transparent 70%);
-  animation:amb3 150s ease-in-out infinite alternate}
-@keyframes amb1{to{transform:translate3d(-70px,60px,0)}}
-@keyframes amb2{to{transform:translate3d(80px,-50px,0)}}
-@keyframes amb3{to{transform:translate3d(-40px,-60px,0)}}
+  background:radial-gradient(circle,rgba(var(--rgb-tag-violet),0.07),transparent 70%)}
 #side,main{position:relative;z-index:1}
 
 /* ---------- 结构玻璃：侧栏 / 顶栏 / 左列表 ---------- */
