@@ -17,8 +17,8 @@ using Microsoft.Web.WebView2.Wpf;
 [assembly: System.Reflection.AssemblyTitle("小米云查看器")]
 [assembly: System.Reflection.AssemblyProduct("miyun-viewer")]
 [assembly: System.Reflection.AssemblyCompany("weiaisuyan")]
-[assembly: System.Reflection.AssemblyVersion("1.3.6.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.3.6.0")]
+[assembly: System.Reflection.AssemblyVersion("1.3.7.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.3.7.0")]
 
 namespace Miyun
 {
