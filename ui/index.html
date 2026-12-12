@@ -666,6 +666,12 @@ header .hacts .sep{width:1px;height:18px;background:var(--line-2);margin:0 var(-
   border:1.5px solid var(--line-3);display:grid;place-items:center;font-size:var(--fs-1);color:var(--fg);line-height:1}
 .mdbody li.task.done .cb,#noteEdit #neBody li.task.done .cb{background:var(--ok);border-color:var(--ok)}
 .mdbody li.task.done>span:last-child,#noteEdit #neBody li.task.done>span:last-child{color:var(--fg-3);text-decoration:line-through}
+/* 待办行的正文格：空行也要撑出高度、光标要看得见（以前空待办点进去完全没光标） */
+#noteEdit #neBody li.task > span:last-child{flex:1;min-width:0;min-height:1.65em;
+  white-space:pre-wrap;word-break:break-word;caret-color:currentColor;outline:none}
+#noteEdit #neBody li.task > span:last-child:empty::before{content:"\200b"}
+#noteEdit #neBody li.task{cursor:text}
+#noteEdit #neBody{caret-color:currentColor}
 .mdbody blockquote{margin:var(--sp-6) 0;padding:var(--sp-4) var(--sp-7);border-left:2px solid var(--accent);
   background:var(--accent-weak);border-radius:0 var(--r-sm) var(--r-sm) 0;color:var(--fg)}
 .mdbody .mdpre{margin:var(--sp-6) 0;padding:var(--sp-6) var(--sp-7);background:var(--bg);border:1px solid var(--line);
@@ -6339,6 +6345,64 @@ function htmlToMd(root){
   return parts.join('').replace(/\n{3,}/g, '\n\n').trim() + '\n';
 }
 
+/* 光标所在的块级元素（p / li / h1.. / blockquote / pre） */
+function mdCaretBlock(ed){
+  const sel = window.getSelection();
+  if(!sel || !sel.rangeCount) return null;
+  let n = sel.getRangeAt(0).startContainer;
+  if(n.nodeType === 3) n = n.parentElement;
+  if(!n || !ed.contains(n)) return null;
+  return n.closest('p,li,div,h1,h2,h3,h4,h5,h6,blockquote,pre') || null;
+}
+function mdPlaceCaret(el, atStart){
+  if(!el) return;
+  const r = document.createRange();
+  r.selectNodeContents(el);
+  r.collapse(!!atStart);
+  const s = window.getSelection();
+  s.removeAllRanges();
+  s.addRange(r);
+}
+/* 把光标所在这一行「原地」变成待办：不新建到下一行去 */
+function mdTaskMake(block){
+  const cb = document.createElement('span'); cb.className = 'cb';
+  const body = document.createElement('span');
+  if(block && /^LI$/i.test(block.tagName)){
+    while(block.firstChild) body.appendChild(block.firstChild);
+    block.appendChild(body);
+    block.insertBefore(cb, body);
+    block.classList.add('task');
+    if(!block.parentNode || !/^(UL|OL)$/i.test(block.parentNode.tagName)){
+      const ul = document.createElement('ul'); ul.className = 'mdlist';
+      block.parentNode.insertBefore(ul, block);
+      ul.appendChild(block);
+    }
+    return body;
+  }
+  const ul = document.createElement('ul'); ul.className = 'mdlist';
+  const li = document.createElement('li'); li.className = 'task';
+  li.appendChild(cb); li.appendChild(body); ul.appendChild(li);
+  if(block && block.replaceWith){
+    body.innerHTML = block.innerHTML || '<br>';
+    block.replaceWith(ul);
+  }else if(block && block.parentNode){
+    body.innerHTML = '<br>';
+    block.parentNode.insertBefore(ul, block.nextSibling);
+  }
+  return body;
+}
+/* 待办行变回普通段落（空待办按回车、或再点一次待办按钮时用） */
+function mdTaskUndo(li){
+  const body = li.querySelector(':scope > span:last-child');
+  const p = document.createElement('p');
+  p.innerHTML = (body && body.innerHTML && body.textContent.trim()) ? body.innerHTML : '<br>';
+  const ul = li.closest('ul');
+  li.remove();
+  if(ul && !ul.querySelector('li')) ul.replaceWith(p);
+  else if(ul && ul.parentNode) ul.parentNode.insertBefore(p, ul.nextSibling);
+  return p;
+}
+
 /* 工具栏命令：直接用浏览器原生命令，撤销/重做也走原生栈 */
 function mdExec(kind, ed){
   ed.focus();
@@ -6377,29 +6441,13 @@ function mdExec(kind, ed){
         break;
       }
       case 'task': {
-        const sel = window.getSelection();
-        if(!sel || !sel.rangeCount) break;
-        const range = sel.getRangeAt(0);
-        let block = range.startContainer;
-        if(block.nodeType === 3) block = block.parentElement;
-        block = block && block.closest ? block.closest('p,div,li') : null;
-        if(block && block.id === 'neBody') block = null;
-        const ul = document.createElement('ul'); ul.className = 'mdlist';
-        const li = document.createElement('li'); li.className = 'task';
-        li.innerHTML = '<span class="cb"></span><span><br></span>';
-        ul.appendChild(li);
-        if(block && /^LI$/i.test(block.tagName)){
-          block.parentNode.insertBefore(li, block.nextSibling);
-        }else if(block && /^P$/i.test(block.tagName) && !block.textContent.trim()){
-          block.replaceWith(ul);
-        }else if(block && block.parentNode){
-          block.parentNode.insertBefore(ul, block.nextSibling);
-        }else{
-          ed.appendChild(ul);
+        const block = mdCaretBlock(ed);
+        const li = (block && /^LI$/i.test(block.tagName) && block.classList.contains('task')) ? block : null;
+        if(li){                       // 已经是待办：再点一次变回普通行
+          mdPlaceCaret(mdTaskUndo(li), false);
+        }else{                        // 普通行：原地变成待办，不是往下新建
+          mdPlaceCaret(mdTaskMake(block), false);
         }
-        const body = li.querySelectorAll('span')[1] || li;
-        const r2 = document.createRange(); r2.selectNodeContents(body); r2.collapse(false);
-        sel.removeAllRanges(); sel.addRange(r2);
         break;
       }
       case 'code': {
@@ -6514,9 +6562,8 @@ function openNoteEditor(note){
   titleIn.addEventListener('input', markDirty);
   /* Ctrl+S = 临时保存：只写本机暂存，不写云端，也不关编辑器 */
   const stage = () => {
-    writeNoteDraft(editingNoteId, titleIn.value, htmlToMd(ed));
+    writeStage('已暂存');
     editorDirty = true;
-    setDirtyTag('已暂存');
     toast('已暂存到本机，点「保存」才写入云端');
   };
   const hookSave = el => el.addEventListener('keydown', e => {
@@ -6527,8 +6574,25 @@ function openNoteEditor(note){
   });
   hookSave(ed); hookSave(titleIn);
 
-  /* 字数统计 + 1.5 秒自动暂存：只写本机草稿，不碰云端 */
-  let autoT = null;
+  /* 自动暂存：按「内容真的变了」才写，不是按时间盲写。
+     以前是敲一下就整篇序列化再写 localStorage；现在比对上一次的快照，
+     没变就直接跳过，改动多的时候也只按 900ms 合并写一次。 */
+  let autoT = null, lastSnap = '';
+  const writeStage = tag => {
+    const md = htmlToMd(ed), t = titleIn.value, s = t + '\u0001' + md;
+    if(s === lastSnap) return false;
+    lastSnap = s;
+    writeNoteDraft(editingNoteId, t, md);
+    if(tag) setDirtyTag(tag);
+    return true;
+  };
+  const autoStage = delay => {
+    clearTimeout(autoT);
+    autoT = setTimeout(() => {
+      if(!editorDirty) return;
+      writeStage('已自动暂存');
+    }, delay === undefined ? 900 : delay);
+  };
   const paintCount = () => {
     const c = $('#neCount');
     if(!c) return;
@@ -6536,20 +6600,75 @@ function openNoteEditor(note){
     c.textContent = n + ' 字';
   };
   paintCount();
-  const autoStage = () => {
-    clearTimeout(autoT);
-    autoT = setTimeout(() => {
-      if(!editorDirty) return;
-      writeNoteDraft(editingNoteId, titleIn.value, htmlToMd(ed));
-      setDirtyTag('已自动暂存');
-    }, 1500);
-  };
   ed.addEventListener('input', () => { paintCount(); autoStage(); });
   titleIn.addEventListener('input', autoStage);
   ed.addEventListener('blur', () => {
     clearTimeout(autoT);
-    if(editorDirty) writeNoteDraft(editingNoteId, titleIn.value, htmlToMd(ed));
+    if(editorDirty) writeStage('已自动暂存');
   });
+
+  /* 待办行里的按键：
+     · 回车 → 下面接着来一条同款待办（样式带下来），不再是普通段落
+     · 空待办回车/退格 → 退出待办，变回普通段落
+     · 这一点官方就是这么做的，以前回车会掉样式、按钮会另起一行 */
+  ed.addEventListener('keydown', e => {
+    if(e.isComposing || e.ctrlKey || e.metaKey || e.altKey) return;
+    if(e.key !== 'Enter' && e.key !== 'Backspace') return;
+    const block = mdCaretBlock(ed);
+    if(!block) return;
+    const li = (/^LI$/i.test(block.tagName) && block.classList.contains('task')) ? block : null;
+    if(!li){
+      /* 标题里按回车：官方是接着来一段正文，不是再来一个同样的标题 */
+      if(e.key === 'Enter' && !e.shiftKey && /^H[1-6]$/i.test(block.tagName)){
+        e.preventDefault();
+        const p = document.createElement('p'); p.innerHTML = '<br>';
+        block.parentNode.insertBefore(p, block.nextSibling);
+        mdPlaceCaret(p, true);
+        markDirty(); autoStage(300);
+      }
+      return;
+    }
+    const body = li.querySelector(':scope > span:last-child');
+    const txt = (body ? body.textContent : '').replace(/\u200b/g, '').trim();
+    if(e.key === 'Backspace'){
+      if(txt) return;                          // 行里还有字，正常删
+      e.preventDefault();
+      mdPlaceCaret(mdTaskUndo(li), false);
+      markDirty(); autoStage(300);
+      return;
+    }
+    if(e.shiftKey) return;                     // Shift+Enter 保留软换行
+    e.preventDefault();
+    if(!txt){                                  // 空待办按回车 = 结束待办
+      mdPlaceCaret(mdTaskUndo(li), true);
+    }else{
+      const ni = document.createElement('li');
+      ni.className = 'task';
+      ni.innerHTML = '<span class="cb"></span><span><br></span>';
+      li.parentNode.insertBefore(ni, li.nextSibling);
+      mdPlaceCaret(ni.lastElementChild, true);
+    }
+    markDirty(); autoStage(300);
+  });
+
+  /* 待办行的点击：点方框勾选/取消；点行内空白处把光标放到行尾（以前点了没光标） */
+  ed.addEventListener('click', e => {
+    const cb = e.target.closest ? e.target.closest('li.task > .cb') : null;
+    if(cb){
+      cb.parentElement.classList.toggle('done');
+      markDirty(); autoStage(300);
+      return;
+    }
+    const li = e.target.closest ? e.target.closest('li.task') : null;
+    if(!li) return;
+    const body = li.querySelector(':scope > span:last-child');
+    if(body && !body.contains(e.target)) mdPlaceCaret(body, false);
+  });
+
+  /* 切页签 / 关窗口前把没落盘的改动补写一次（按内容比对，重复调用不会重复写） */
+  const onHide = () => { if(editorDirty && document.body.contains(ed)) writeStage('已自动暂存'); };
+  window.addEventListener('beforeunload', onHide);
+  document.addEventListener('visibilitychange', onHide);
 
   /* 全屏写作：只隐藏左侧列表，不调系统全屏，退出时原样恢复 */
   const fullBtn = $('#neFull');
@@ -6599,6 +6718,9 @@ function openNoteEditor(note){
   });
 
   const close = () => {
+    clearTimeout(autoT);
+    window.removeEventListener('beforeunload', onHide);
+    document.removeEventListener('visibilitychange', onHide);
     if(editorDirty && !confirm('还有没保存的修改，确定放弃？')) return;
     editorDirty = false;
     dropNoteDraft(editingNoteId);          // 取消 = 连本机暂存一起丢弃
