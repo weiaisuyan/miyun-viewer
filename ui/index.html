@@ -451,7 +451,7 @@ header .hacts .sep{width:1px;height:18px;background:var(--line-2);margin:0 var(-
 .card img{width:100%;height:100%;object-fit:cover;display:block;opacity:0;transition:opacity .28s var(--ease);
   -webkit-user-drag:element}
 .card img.ready{opacity:1}
-.card.skc{background:var(--surface-2);animation:skPulse 1.5s ease-in-out infinite}
+.card.skc{background:var(--surface-2)}
 @keyframes skPulse{0%,100%{opacity:.5}50%{opacity:.95}}
 .card .ph{position:absolute;inset:0;
   background:linear-gradient(100deg,var(--surface) 25%,var(--surface-3) 45%,var(--surface) 65%);
@@ -666,6 +666,12 @@ header .hacts .sep{width:1px;height:18px;background:var(--line-2);margin:0 var(-
   border:1.5px solid var(--line-3);display:grid;place-items:center;font-size:var(--fs-1);color:var(--fg);line-height:1}
 .mdbody li.task.done .cb,#noteEdit #neBody li.task.done .cb{background:var(--ok);border-color:var(--ok)}
 .mdbody li.task.done>span:last-child,#noteEdit #neBody li.task.done>span:last-child{color:var(--fg-3);text-decoration:line-through}
+/* 待办行的正文格：空行也要撑出高度、光标要看得见（以前空待办点进去完全没光标） */
+#noteEdit #neBody li.task > span:last-child{flex:1;min-width:0;min-height:1.65em;
+  white-space:pre-wrap;word-break:break-word;caret-color:currentColor;outline:none}
+#noteEdit #neBody li.task > span:last-child:empty::before{content:"\200b"}
+#noteEdit #neBody li.task{cursor:text}
+#noteEdit #neBody{caret-color:currentColor}
 .mdbody blockquote{margin:var(--sp-6) 0;padding:var(--sp-4) var(--sp-7);border-left:2px solid var(--accent);
   background:var(--accent-weak);border-radius:0 var(--r-sm) var(--r-sm) 0;color:var(--fg)}
 .mdbody .mdpre{margin:var(--sp-6) 0;padding:var(--sp-6) var(--sp-7);background:var(--bg);border:1px solid var(--line);
@@ -1915,7 +1921,7 @@ header,header .htitle,header .spacer,#brand{cursor:default}
 }
 .card img.ready{opacity:1;filter:blur(0);transform:scale(1)}
 .card.skc{background:linear-gradient(180deg,var(--line),rgba(var(--rgb-white),0.025));
-  border-color:rgba(var(--rgb-white),0.06);animation:skPulse 1.8s ease-in-out infinite}
+  border-color:rgba(var(--rgb-white),0.06)}
 .card .ph{
   background:linear-gradient(100deg,rgba(var(--rgb-white),0.035) 25%,rgba(var(--rgb-white),0.1) 45%,rgba(var(--rgb-white),0.035) 65%);
   background-size:220% 100%;
@@ -3422,42 +3428,132 @@ function showLeft(on){
 }
 
 
-/* ---------- 缩略图加载队列 ----------
-   一次把整片卡片的 src 都设上去，浏览器会同时发起几十个请求互相抢带宽，
-   滚动时该出现的那几张反而排在后面。这里改成：只在需要时取，
-   全局最多 6 个并发（正好是 Chromium 单域名上限），按插入顺序先到先得。 */
-const THUMB_Q = { lim: 6, run: 0, q: [] };
+/* ---------- 缩略图加载队列（按视口距离排序） ----------
+   旧实现是纯先进先出：滚动时视口上下各 2000px 里那些「已经离屏、但还在 DOM 里」
+   的图排在队头，6 个连接被它们占满，正看着的那几张反而排在队尾 —— 表现就是
+   「后面的缩略图出来了、前面的出不来」。而且 dataset.thumbQ 一旦置 1 永不清除，
+   队列里被判「已脱离文档」而跳过的图再也不会重新入队（复用 GAL_POOL 整棵树
+   挂回文档时，这些图就永久空白）。
+
+   现在改成需求队列：滚动静下来就重排一次，只认还在文档里的 img，按「到视口的
+   距离」取最近的先加载，超过两屏的先不发；被跳过的图不写死标记，滚回来还能重新
+   入队。服务端已经缓存过的走 /api/thumbs 批量打包，一个请求拿几十张。 */
+const THUMB = { lim: 6, run: 0, pend: new Set(), kick: 0, at: 0, batch: false };
+
 function thumbEnqueue(img){
-  if(!img || !img.dataset || !img.dataset.thumb || img.dataset.thumbQ) return;
-  img.dataset.thumbQ = '1';
-  THUMB_Q.q.push(img);
+  if(!img || !img.dataset || !img.dataset.thumb) return;
+  if(img.dataset.thumbOk) return;              // 已经显示出来了
+  THUMB.pend.add(img);
+  thumbKick();
+}
+
+/* 合并滚动/入队的抖动：最多约 8 次/秒；滚动过程中也持续补图，不是等停下才补 */
+function thumbKick(){
+  const now = Date.now();
+  if(now - THUMB.at > 120){ THUMB.at = now; thumbPump(); return; }
+  if(THUMB.kick) return;
+  THUMB.kick = setTimeout(() => { THUMB.kick = 0; THUMB.at = Date.now(); thumbPump(); }, 120);
+}
+
+function thumbStart(img){
+  if(img.dataset.thumbBusy || img.dataset.thumbOk) return;
+  img.dataset.thumbBusy = '1';
+  THUMB.run++;
+  let done = false;
+  /* 注意：卡片模板自带 onload="imgOk(this)"（负责把图片从 opacity:0 点亮、
+     并移除占位块）。这里只能用 addEventListener，绝不能赋值 img.onload，
+     否则会把模板里的处理器覆盖掉 —— 图加载成功了也一直不可见。 */
+  const fin = ok => {
+    if(done) return;
+    done = true;
+    img.removeEventListener('load', onLoad);
+    img.removeEventListener('error', onErr);
+    clearTimeout(wd);
+    delete img.dataset.thumbBusy;
+    if(ok) img.dataset.thumbOk = '1';
+    THUMB.pend.delete(img);
+    THUMB.run = Math.max(0, THUMB.run - 1);
+    thumbKick();
+  };
+  const onLoad = () => fin(true);
+  const onErr = () => fin(false);
+  const wd = setTimeout(() => fin(false), 15000);   // 卡住的图不要永久占坑
+  img.addEventListener('load', onLoad);
+  img.addEventListener('error', onErr);
+  img.src = img.dataset.thumb;
+}
+
+/* 先把「服务端已经缓存好的」批量取回来：一个请求几十张，省掉一轮轮排队 */
+async function thumbBatch(items){
+  if(THUMB.batch || !items.length) return;
+  THUMB.batch = true;
+  let hit = {};
+  try{
+    const r = await api('/api/thumbs?size=small&ids=' +
+      items.map(t => encodeURIComponent(t[1])).join(','));
+    hit = r.d || {};
+  }catch(_){}
+  THUMB.batch = false;
+  for(const [img, mid] of items){
+    if(!img.isConnected || img.dataset.thumbOk) continue;
+    const u = hit[mid];
+    if(u){ img.dataset.thumbOk = '1'; THUMB.pend.delete(img); img.src = u; }
+    else img.dataset.thumbB = '1';        // 服务端没缓存：这次改走单张
+  }
   thumbPump();
 }
+
 function thumbPump(){
-  while(THUMB_Q.run < THUMB_Q.lim && THUMB_Q.q.length){
-    const img = THUMB_Q.q.shift();
-    if(!img.isConnected){ continue; }
-    const url = img.dataset.thumb;
-    THUMB_Q.run++;
-    let done = false;
-    /* 注意：卡片模板自带 onload="imgOk(this)"（负责把图片从 opacity:0 点亮、
-       并移除占位块）。这里只能用 addEventListener，绝不能赋值 img.onload，
-       否则会把模板里的处理器覆盖掉 —— 图加载成功了也一直不可见。 */
-    const fin = () => {
-      if(done) return;
-      done = true;
-      img.removeEventListener('load', fin);
-      img.removeEventListener('error', fin);
-      clearTimeout(wd);
-      THUMB_Q.run = Math.max(0, THUMB_Q.run - 1);
-      thumbPump();
-    };
-    const wd = setTimeout(fin, 15000);      // 卡住的图不要永久占坑
-    img.addEventListener('load', fin);
-    img.addEventListener('error', fin);
-    img.src = url;
+  const c = $('#content');
+  const vh = (c && c.clientHeight) || window.innerHeight || 800;
+  const vTop = c ? c.scrollTop : 0;
+  const vBot = vTop + vh;
+  const list = [];
+  THUMB.pend.forEach(img => {
+    if(!img.isConnected || !img.dataset.thumb || img.dataset.thumbOk){
+      THUMB.pend.delete(img);
+      return;
+    }
+    /* 距离用「所在日期的偏移」算，不去调 getBoundingClientRect：
+       一屏几十张图逐个量矩形会强制重排，滚动时反而卡。 */
+    let d;
+    const day = img.closest ? img.closest('.day') : null;
+    if(day && gal.byYmd){
+      const info = gal.byYmd.get(day.dataset.ymd);
+      if(info){
+        d = info.off > vBot ? info.off - vBot
+          : (info.off + info.h < vTop ? vTop - (info.off + info.h) : 0);
+      }
+    }
+    if(d === undefined){
+      const r = img.getBoundingClientRect();
+      d = (r.bottom >= vTop && r.top <= vBot) ? 0
+        : Math.min(Math.abs(r.top - vBot), Math.abs(vTop - r.bottom));
+    }
+    list.push([d, img]);
+  });
+  list.sort((a, b) => a[0] - b[0]);
+  const far = vh * 2;
+  /* 已经缓存的先批量要一次（只取最近 40 张，每张只试一次） */
+  if(!THUMB.batch && THUMB.run === 0){
+    const ids = [];
+    for(let i = 0; i < list.length && ids.length < 40; i++){
+      const d = list[i][0], img = list[i][1];
+      if(d > far || img.dataset.thumbB) continue;
+      const u = img.dataset.thumb;
+      if(u.indexOf('/api/thumb?') !== 0) continue;
+      const m = /[?&]id=([^&]+)/.exec(u);
+      if(m) ids.push([img, decodeURIComponent(m[1])]);
+    }
+    if(ids.length >= 5){ thumbBatch(ids); return; }
+  }
+  for(let i = 0; i < list.length && THUMB.run < THUMB.lim; i++){
+    const d = list[i][0], img = list[i][1];
+    if(d > far) break;                   // 更远的先不动，滚近了再说
+    thumbStart(img);
   }
 }
+
 function thumbSweep(root){
   const r = root || document;
   if(r.nodeType === 1 && r.tagName === 'IMG') thumbEnqueue(r);
@@ -4617,7 +4713,10 @@ const gal = {
   cells: [],            // 时间轴刻度（按日期倒序）
   filled: new Set(),    // 已经灌过卡片的 'YYYYMMDD'
   ranges: [],           // 已成功取过数的日期区间 [[lo, hi], ...]（'YYYYMMDD'）
-  fetching: false,      // 同时只发一个区间请求，别把后端压垮
+  fetching: 0,          // 正在跑的区间请求数（最多 2 段并行）
+  fetchq: [],           // 排队中的区间请求 [{k,sd,ed}]
+  inflight: new Map(),  // 正在请求中的区间 key -> {sd,ed}，防止同一段重复发
+  pumpAt: 0,            // galPump 上次真正执行的时间（合并滚动事件用）
   dayItems: new Map(),  // 'YYYYMMDD' -> items[]（重画占位块时贴回，不再请求）
   items: new Map(),     // id -> item
   order: [],            // 已加载条目（时间倒序），预览器上下张靠它
@@ -4652,18 +4751,58 @@ function galMemoTouch(){
   }
 }
 
-/* 把某一天缓存里的照片直接贴进网格；返回 false 表示这天还没缓存过 */
-function galFillDay(el, ymd){
-  if(!el || !gal.dayItems) return false;
-  const arr = gal.dayItems.get(ymd);
-  if(!arr || !arr.length) return false;
+/* 把一天的卡片按 id「增量」贴进格子：
+   已有的卡片节点一个都不动（缩略图不会重新淡入），只追加缺的那些。
+   旧实现每回一页数据就 grid.innerHTML 全量重建，同一天最多重建 6 次，
+   表现就是滚动时整片缩略图反复闪、而且已经出来的图又被置回空白。 */
+function galRenderDay(el, arr, ymd){
+  if(!el || !arr || !arr.length) return false;
   const grid = el.querySelector('.grid');
   if(!grid) return false;
-  grid.innerHTML = arr.map(it => cardHTML(it)).join('');
+  /* 骨架块只在第一次灌真卡片时清掉 */
+  if(grid.querySelector('.card.skc')) grid.innerHTML = '';
+  const have = new Set();
+  grid.querySelectorAll('.card[data-key]').forEach(c => have.add(c.dataset.key));
+  for(let i = 0; i < arr.length; i++){
+    const it = arr[i];
+    const k = String(it.id);
+    if(have.has(k)) continue;
+    const box = document.createElement('div');
+    box.innerHTML = cardHTML(it);
+    const card = box.firstElementChild;
+    if(!card) continue;
+    have.add(k);
+    card.dataset.date = String(it.date || 0);
+    /* 正常情况新来的更旧，直接接在末尾；偶尔更新的（刚上传的照片）按时间插进去 */
+    const last = grid.lastElementChild;
+    const nd = Number(it.date) || 0;
+    if(!last || last.classList.contains('skc') || (+last.dataset.date || 0) >= nd){
+      grid.appendChild(card);
+    }else{
+      let node = grid.firstElementChild, put = false;
+      while(node){
+        if(!node.classList.contains('skc') && (+node.dataset.date || 0) < nd){
+          grid.insertBefore(card, node);
+          put = true;
+          break;
+        }
+        node = node.nextElementSibling;
+      }
+      if(!put) grid.appendChild(card);
+    }
+  }
   const cnt = el.querySelector('.dayh .n');
   if(cnt) cnt.textContent = arr.length + ' 项';
   gal.filled.add(ymd);
   return true;
+}
+
+/* 把某一天缓存里的照片贴进网格；返回 false 表示这天还没缓存过 */
+function galFillDay(el, ymd){
+  if(!el || !gal.dayItems) return false;
+  const arr = gal.dayItems.get(ymd);
+  if(!arr || !arr.length) return false;
+  return galRenderDay(el, arr, ymd);
 }
 
 /* 量一次几何：一天块 = 固定开销(base) + 行数 × 行高(rowH)
@@ -4887,9 +5026,13 @@ function galIndexRange(lo, hi){
   return [Math.max(0, i0), Math.min(off.length - 1, i1)];
 }
 
-/* 不依赖 requestAnimationFrame：窗口被遮挡/最小化时 rAF 会被暂停，滚动就再也不补数 */
+/* 不依赖 requestAnimationFrame：窗口被遮挡/最小化时 rAF 会被暂停，滚动就再也不补数。
+   另外合并滚动事件：同一帧里连发十几个 scroll 时只算一次窗口，避免滚动中反复量布局。 */
 function galPump(){
-  galWindow();
+  const now = Date.now();
+  if(now - (gal.pumpAt || 0) >= 50){ gal.pumpAt = now; galWindow(); return; }
+  if(gal.raf) return;
+  gal.raf = setTimeout(() => { gal.raf = 0; gal.pumpAt = Date.now(); galWindow(); }, 50);
 }
 
 /* 视口里的空格先摆上占位卡片：日期条和图片位立刻有骨架，不是一块黑板 */
@@ -4906,56 +5049,125 @@ function galSkeletonDay(el, n){
 function galWindow(){
   if(!gal.idx || !gal.dayOff.length) return;
   const c = $('#content');
-  const BUF = 2000;
-  const rng = galIndexRange(c.scrollTop - BUF, c.scrollTop + c.clientHeight + BUF);
+  const BUF = 2000;          // 取数范围：上下各 2000px 都算「即将要看」
+  const FILL = 240;          // 铺骨架范围：只铺视口附近，远处等滚到再说
+  const vTop = c.scrollTop, vBot = vTop + c.clientHeight;
+  const rng = galIndexRange(vTop - BUF, vBot + BUF);
   const i0 = rng[0], i1 = rng[1];
   const D = gal.idx.days;
   const pool = $('#vpool');
-  let gapStart = -1, gapEnd = -1;
   let filledAny = false;
+  const gaps = [];           // 没取过数的连续日期段，按从上到下排
+  let curGap = null;
   for(let i = i0; i <= i1; i++){
     const d = D[i];
     if(!gal.filled.has(d.ymd) && pool){
       const el = pool.querySelector(`.day[data-ymd="${d.ymd}"]`);
-      /* 有缓存就先贴真卡片，没有才铺占位卡：这是「切回相册不闪骨架」的关键 */
+      /* 有缓存就先贴真卡片（切回相册不闪骨架）；没有才铺骨架，
+         而且只铺视口上下 240px 以内的——以前整个 2000px 缓冲区都铺 80 个
+         脉动占位块，滚一下满屏灰块跳，看着就是「闪」。 */
       if(galFillDay(el, d.ymd)) filledAny = true;
-      else galSkeletonDay(el, d.n);
+      else if(gal.dayOff[i] < vBot + FILL && gal.dayOff[i] + gal.dayH[i] > vTop - FILL){
+        galSkeletonDay(el, d.n);
+      }
     }
     if(!galCovered(d.ymd)){
-      if(gapStart < 0) gapStart = i;
-      gapEnd = i;
-    }else if(gapStart >= 0){
-      break;                        // 一次只补一个空洞，补完再找下一个
-    }
+      if(curGap && curGap.end + 1 === i) curGap.end = i;
+      else { curGap = {start: i, end: i}; gaps.push(curGap); }
+    }else curGap = null;
   }
   if(filledAny) bindCards();
-  if(gapStart < 0) return;
-  // 索引是日期倒序的：gapStart 的日期更新、gapEnd 更旧，接口要 startDate <= endDate
-  galFetchRange(D[gapEnd].ymd, D[gapStart].ymd);
+  /* 可见范围内的空洞，按先后排进取数队列（最多两段同时跑） */
+  for(let i = 0; i < gaps.length && i < 2; i++){
+    const g = gaps[i];
+    // 索引是日期倒序的：start 更新、end 更旧，接口要 startDate <= endDate
+    galQueueFetch(D[g.end].ymd, D[g.start].ymd);
+  }
+  /* 预取：把视口下面一屏多的日期段也提前排上，滚下去就不用等 */
+  {
+    const nxt = galIndexRange(vBot, vBot + c.clientHeight * 1.4);
+    let s = -1, e = -1;
+    for(let i = nxt[0]; i <= nxt[1]; i++){
+      if(galCovered(D[i].ymd)) continue;
+      if(s < 0) s = i;
+      e = i;
+    }
+    if(s >= 0 && D[e] && D[s]) galQueueFetch(D[e].ymd, D[s].ymd);
+  }
+}
+
+/* 取数队列：可见段和预取段可以并行（最多 2 段），排进来就按顺序跑；
+   同一段不重复排（滚回去再滚回来不会把同一个区间反复请求）。 */
+function galQueueFetch(sd, ed){
+  if(!sd || !ed) return;
+  const k = sd + '|' + ed;
+  if(gal.inflight.has(k)) return;
+  /* 已经有一段更大的区间在跑，就不用再排这一小段 */
+  if(gal.inflight.size){
+    let covered = false;
+    gal.inflight.forEach(iv => { if(iv.sd <= sd && iv.ed >= ed) covered = true; });
+    if(covered) return;
+  }
+  for(let i = 0; i < gal.fetchq.length; i++){
+    const x = gal.fetchq[i];
+    if(x.k === k || (x.sd <= sd && x.ed >= ed)) return;   // 已经排了覆盖它的区间
+  }
+  gal.fetchq.push({k, sd, ed});
+  galFetchTick();
+}
+
+function galFetchTick(){
+  while(gal.fetching < 2 && gal.fetchq.length){
+    const job = gal.fetchq.shift();
+    gal.fetching++;
+    gal.inflight.set(job.k, job);
+    const done = () => {
+      gal.inflight.delete(job.k);
+      gal.fetching = Math.max(0, gal.fetching - 1);
+      setTimeout(galFetchTick, 0);
+    };
+    galFetchRange(job.sd, job.ed).then(done, done);
+  }
 }
 
 async function galFetchRange(sd, ed){
-  if(gal.fetching) return;
-  gal.fetching = true;
   const mySeq = gal.seq;
-  const got = [];
+  /* 相簿/视频态在请求开始时就钉住：中途换相簿（seq 变了）不会把上一本的日期
+     区间套到新相簿上，也不会把结果写进新相簿的状态里 */
+  const myAlbum = gal.album, myVideo = !!gal.video;
+  /* 小米取图接口是按张数计时的（实测约 10ms/张：30 张 0.7s、60 张 0.9s、200 张 1.8s，
+     跟报文大小无关）。一页 30 张要翻 10 轮才够一屏，所以改成 60 张一页、
+     每页回来立刻贴，不再等全部翻完。 */
   try{
-    for(let page = 0; page < 12; page++){
-      const r = await api(`/api/items?album=${encodeURIComponent(gal.album)}`
-        + `&page=${page}&limit=200&sd=${sd}&ed=${ed}` + (gal.video ? '&video=1' : ''));
+    let n = 0, oldest = null, complete = false;
+    for(let page = 0; page < 8; page++){
+      const r = await api(`/api/items?album=${encodeURIComponent(myAlbum)}`
+        + `&page=${page}&limit=60&sd=${sd}&ed=${ed}` + (myVideo ? '&video=1' : ''));
       if(gal.seq !== mySeq) return;
       const items = r.items || [];
-      for(let j = 0; j < items.length; j++) got.push(items[j]);
-      if(r.lastPage || !items.length) break;
+      if(!items.length){ complete = true; break; }
+      for(let j = 0; j < items.length; j++){
+        if(items[j].date){
+          const d = new Date(items[j].date);
+          const k = d.getFullYear() + String(d.getMonth() + 1).padStart(2, '0')
+            + String(d.getDate()).padStart(2, '0');
+          if(!oldest || k < oldest) oldest = k;
+        }
+      }
+      n += items.length;
+      galTakeItems(items);            // 每页回来就贴，不等全部
+      galPump();
+      if(r.lastPage){ complete = true; break; }
+      if(n >= 360) break;             // 一次最多拉 6 页，剩下的交给下一次滚动补
     }
   }catch(e){
-    gal.fetching = false;
     return;                         // 失败不记覆盖，下次滚动还会再试
   }
-  gal.fetching = false;
   if(gal.seq !== mySeq) return;
-  galAddRange(sd, ed);
-  galTakeItems(got);
+  /* 没拉完就只记到「已经取到的最旧那天」，剩下的日期留着下次继续补，
+     否则一次没取完却标记整段已覆盖，那些天会永远不出图 */
+  if(complete || !oldest) galAddRange(sd, ed);
+  else galAddRange(oldest, ed);
   galPump();
 }
 
@@ -4979,14 +5191,8 @@ function galTakeItems(items){
   byDay.forEach((arr, ek) => {
     const el = pool.querySelector(`.day[data-ymd="${ek}"]`);
     if(!el) return;
-    const grid = el.querySelector('.grid');
-    if(grid){
-      const all = gal.dayItems.get(ek) || arr;
-      grid.innerHTML = all.map(it => cardHTML(it)).join('');
-      const cnt = el.querySelector('.dayh .n');
-      if(cnt) cnt.textContent = all.length + ' 项';
-    }
-    gal.filled.add(ek);
+    /* 增量贴：只追加这一页里新的，已经在格子里的卡片原样留着 */
+    galRenderDay(el, gal.dayItems.get(ek) || arr, ek);
   });
   if(items.length){
     const have = new Set(gal.order.map(x => String(x.id)));
@@ -5012,12 +5218,8 @@ function galRefill(){
     const ek = need[i];
     const arr = gal.dayItems.get(ek);
     const el = pool.querySelector(`.day[data-ymd="${ek}"]`);
-    const grid = el ? el.querySelector('.grid') : null;
-    if(!grid) continue;
-    grid.innerHTML = arr.map(it => cardHTML(it)).join('');
-    const cnt = el.querySelector('.dayh .n');
-    if(cnt) cnt.textContent = arr.length + ' 项';
-    gal.filled.add(ek);
+    if(!el || !arr) continue;
+    galRenderDay(el, arr, ek);
   }
   if(need.length) bindCards();
 }
@@ -5100,7 +5302,8 @@ async function loadAlbum(id, opts){
   gal.album = id; gal.video = !!o.video;
   gal.idx = null; gal.byYm = new Map(); gal.byYmd = new Map(); gal.cells = [];
   gal.dayH = []; gal.dayOff = []; gal.total = 0;
-  gal.filled = new Set(); gal.ranges = []; gal.fetching = false;
+  gal.filled = new Set(); gal.ranges = [];
+  gal.fetching = 0; gal.fetchq = []; gal.pumpAt = 0;   // 换相簿：清掉排队和并行计数
   gal.dayItems = new Map(); gal.items = new Map(); gal.order = [];
   gal.flowDay = null; gal.flowEl = null;
   /* 同一本相簿这次已经加载过：把索引 + 已取到的照片条目恢复回来，
@@ -5217,6 +5420,7 @@ function buildTimeline(){
 function renderTimeline(){
   const tl = $('#tl');
   if(!tl) return;
+  _tlTickN = -1;                     // 刻度重建了，缓存的节点作废
   if(typeof TAB === 'undefined' || TAB !== 'gallery'){ hideTimeline(); return; }
   const cells = gal.cells || [];
   if(!cells.length){ hideTimeline(); return; }
@@ -5368,6 +5572,7 @@ function bindTimeline(cells){
 
 /* 当前位置：官方就是「滚动进度」（scrollTop / scrollHeight）。滚动条现在等于
    整本相册，所以进度同时就是日期位置；刻度高亮另外按日期二分算。 */
+let _tlTickEls = [], _tlTickN = -1;
 function updateTimelineActive(){
   const tl = $('#tl');
   if(!tl || !tl.classList.contains('on')) return;
@@ -5395,14 +5600,27 @@ function updateTimelineActive(){
   const d = gal.idx.days[cur];
   if(!d) return;
   const k = ymkOf(d.y, d.m);
-  const ticks = [...tl.querySelectorAll('.tick')];
-  ticks.forEach((t, i) => {
+  /* 刻度节点只查一次并缓存：以前每滚一帧都 querySelectorAll 一遍整条时间轴，
+     等于每帧多一次全树扫描，滚动就是被这么拖慢的 */
+  if(_tlTickN !== cells.length){
+    _tlTickEls = Array.prototype.slice.call(tl.querySelectorAll('.tick'));
+    _tlTickN = cells.length;
+  }
+  for(let i = 0; i < _tlTickEls.length; i++){
     const cc = cells[i];
-    if(!cc) return;
-    t.classList.toggle('on', ymkOf(cc.y, cc.m) === k);
-  });
+    if(!cc) continue;
+    const t = _tlTickEls[i];
+    const on = ymkOf(cc.y, cc.m) === k;
+    if(on !== t.classList.contains('on')) t.classList.toggle('on', on);   // 没变就不碰 DOM
+  }
 }
-$('#content').addEventListener('scroll', updateTimelineActive, {passive:true});
+let _tlT = 0;
+$('#content').addEventListener('scroll', () => {
+  clearTimeout(_tlT);
+  _tlT = setTimeout(updateTimelineActive, 30);      // 30ms 合并：滚动中不再每帧算一次
+}, {passive:true});
+/* 滚动时重新按视口距离排缩略图：正看着的永远排最前 */
+$('#content').addEventListener('scroll', () => { if(TAB === 'gallery') thumbKick(); }, {passive:true});
 
 let _thumbPx = 0, _thumbKey = '';
 function thumbPx(){
@@ -5420,7 +5638,7 @@ function cardHTML(it){
   const isVid = it.type==='video';
   return `<div class="card${sel.has(it.id)?' sel':''}" data-key="${esc(it.id)}" tabindex="0">
     <div class="ph"></div>
-    ${it.thumbUrl?`<img loading="lazy" decoding="async" data-thumb="${esc(it.thumbUrl)}" alt=""
+    ${it.thumbUrl?`<img decoding="async" data-thumb="${esc(it.thumbUrl)}" alt=""
         draggable="true" onload="imgOk(this)" onerror="imgFail(this)">`:''}
     ${isVid?`<span class="vt">${ICO('i-play','fill')}视频${it.dur? ' '+fmtClock(it.dur) : ''}</span>`:''}
     <span class="tick" role="checkbox" aria-checked="${sel.has(it.id)}" title="选择">${ICO('i-check')}</span>
@@ -6287,6 +6505,64 @@ function htmlToMd(root){
   return parts.join('').replace(/\n{3,}/g, '\n\n').trim() + '\n';
 }
 
+/* 光标所在的块级元素（p / li / h1.. / blockquote / pre） */
+function mdCaretBlock(ed){
+  const sel = window.getSelection();
+  if(!sel || !sel.rangeCount) return null;
+  let n = sel.getRangeAt(0).startContainer;
+  if(n.nodeType === 3) n = n.parentElement;
+  if(!n || !ed.contains(n)) return null;
+  return n.closest('p,li,div,h1,h2,h3,h4,h5,h6,blockquote,pre') || null;
+}
+function mdPlaceCaret(el, atStart){
+  if(!el) return;
+  const r = document.createRange();
+  r.selectNodeContents(el);
+  r.collapse(!!atStart);
+  const s = window.getSelection();
+  s.removeAllRanges();
+  s.addRange(r);
+}
+/* 把光标所在这一行「原地」变成待办：不新建到下一行去 */
+function mdTaskMake(block){
+  const cb = document.createElement('span'); cb.className = 'cb';
+  const body = document.createElement('span');
+  if(block && /^LI$/i.test(block.tagName)){
+    while(block.firstChild) body.appendChild(block.firstChild);
+    block.appendChild(body);
+    block.insertBefore(cb, body);
+    block.classList.add('task');
+    if(!block.parentNode || !/^(UL|OL)$/i.test(block.parentNode.tagName)){
+      const ul = document.createElement('ul'); ul.className = 'mdlist';
+      block.parentNode.insertBefore(ul, block);
+      ul.appendChild(block);
+    }
+    return body;
+  }
+  const ul = document.createElement('ul'); ul.className = 'mdlist';
+  const li = document.createElement('li'); li.className = 'task';
+  li.appendChild(cb); li.appendChild(body); ul.appendChild(li);
+  if(block && block.replaceWith){
+    body.innerHTML = block.innerHTML || '<br>';
+    block.replaceWith(ul);
+  }else if(block && block.parentNode){
+    body.innerHTML = '<br>';
+    block.parentNode.insertBefore(ul, block.nextSibling);
+  }
+  return body;
+}
+/* 待办行变回普通段落（空待办按回车、或再点一次待办按钮时用） */
+function mdTaskUndo(li){
+  const body = li.querySelector(':scope > span:last-child');
+  const p = document.createElement('p');
+  p.innerHTML = (body && body.innerHTML && body.textContent.trim()) ? body.innerHTML : '<br>';
+  const ul = li.closest('ul');
+  li.remove();
+  if(ul && !ul.querySelector('li')) ul.replaceWith(p);
+  else if(ul && ul.parentNode) ul.parentNode.insertBefore(p, ul.nextSibling);
+  return p;
+}
+
 /* 工具栏命令：直接用浏览器原生命令，撤销/重做也走原生栈 */
 function mdExec(kind, ed){
   ed.focus();
@@ -6325,29 +6601,13 @@ function mdExec(kind, ed){
         break;
       }
       case 'task': {
-        const sel = window.getSelection();
-        if(!sel || !sel.rangeCount) break;
-        const range = sel.getRangeAt(0);
-        let block = range.startContainer;
-        if(block.nodeType === 3) block = block.parentElement;
-        block = block && block.closest ? block.closest('p,div,li') : null;
-        if(block && block.id === 'neBody') block = null;
-        const ul = document.createElement('ul'); ul.className = 'mdlist';
-        const li = document.createElement('li'); li.className = 'task';
-        li.innerHTML = '<span class="cb"></span><span><br></span>';
-        ul.appendChild(li);
-        if(block && /^LI$/i.test(block.tagName)){
-          block.parentNode.insertBefore(li, block.nextSibling);
-        }else if(block && /^P$/i.test(block.tagName) && !block.textContent.trim()){
-          block.replaceWith(ul);
-        }else if(block && block.parentNode){
-          block.parentNode.insertBefore(ul, block.nextSibling);
-        }else{
-          ed.appendChild(ul);
+        const block = mdCaretBlock(ed);
+        const li = (block && /^LI$/i.test(block.tagName) && block.classList.contains('task')) ? block : null;
+        if(li){                       // 已经是待办：再点一次变回普通行
+          mdPlaceCaret(mdTaskUndo(li), false);
+        }else{                        // 普通行：原地变成待办，不是往下新建
+          mdPlaceCaret(mdTaskMake(block), false);
         }
-        const body = li.querySelectorAll('span')[1] || li;
-        const r2 = document.createRange(); r2.selectNodeContents(body); r2.collapse(false);
-        sel.removeAllRanges(); sel.addRange(r2);
         break;
       }
       case 'code': {
@@ -6462,9 +6722,8 @@ function openNoteEditor(note){
   titleIn.addEventListener('input', markDirty);
   /* Ctrl+S = 临时保存：只写本机暂存，不写云端，也不关编辑器 */
   const stage = () => {
-    writeNoteDraft(editingNoteId, titleIn.value, htmlToMd(ed));
+    writeStage('已暂存');
     editorDirty = true;
-    setDirtyTag('已暂存');
     toast('已暂存到本机，点「保存」才写入云端');
   };
   const hookSave = el => el.addEventListener('keydown', e => {
@@ -6475,8 +6734,25 @@ function openNoteEditor(note){
   });
   hookSave(ed); hookSave(titleIn);
 
-  /* 字数统计 + 1.5 秒自动暂存：只写本机草稿，不碰云端 */
-  let autoT = null;
+  /* 自动暂存：按「内容真的变了」才写，不是按时间盲写。
+     以前是敲一下就整篇序列化再写 localStorage；现在比对上一次的快照，
+     没变就直接跳过，改动多的时候也只按 900ms 合并写一次。 */
+  let autoT = null, lastSnap = '';
+  const writeStage = tag => {
+    const md = htmlToMd(ed), t = titleIn.value, s = t + '\u0001' + md;
+    if(s === lastSnap) return false;
+    lastSnap = s;
+    writeNoteDraft(editingNoteId, t, md);
+    if(tag) setDirtyTag(tag);
+    return true;
+  };
+  const autoStage = delay => {
+    clearTimeout(autoT);
+    autoT = setTimeout(() => {
+      if(!editorDirty) return;
+      writeStage('已自动暂存');
+    }, delay === undefined ? 900 : delay);
+  };
   const paintCount = () => {
     const c = $('#neCount');
     if(!c) return;
@@ -6484,20 +6760,75 @@ function openNoteEditor(note){
     c.textContent = n + ' 字';
   };
   paintCount();
-  const autoStage = () => {
-    clearTimeout(autoT);
-    autoT = setTimeout(() => {
-      if(!editorDirty) return;
-      writeNoteDraft(editingNoteId, titleIn.value, htmlToMd(ed));
-      setDirtyTag('已自动暂存');
-    }, 1500);
-  };
   ed.addEventListener('input', () => { paintCount(); autoStage(); });
   titleIn.addEventListener('input', autoStage);
   ed.addEventListener('blur', () => {
     clearTimeout(autoT);
-    if(editorDirty) writeNoteDraft(editingNoteId, titleIn.value, htmlToMd(ed));
+    if(editorDirty) writeStage('已自动暂存');
   });
+
+  /* 待办行里的按键：
+     · 回车 → 下面接着来一条同款待办（样式带下来），不再是普通段落
+     · 空待办回车/退格 → 退出待办，变回普通段落
+     · 这一点官方就是这么做的，以前回车会掉样式、按钮会另起一行 */
+  ed.addEventListener('keydown', e => {
+    if(e.isComposing || e.ctrlKey || e.metaKey || e.altKey) return;
+    if(e.key !== 'Enter' && e.key !== 'Backspace') return;
+    const block = mdCaretBlock(ed);
+    if(!block) return;
+    const li = (/^LI$/i.test(block.tagName) && block.classList.contains('task')) ? block : null;
+    if(!li){
+      /* 标题里按回车：官方是接着来一段正文，不是再来一个同样的标题 */
+      if(e.key === 'Enter' && !e.shiftKey && /^H[1-6]$/i.test(block.tagName)){
+        e.preventDefault();
+        const p = document.createElement('p'); p.innerHTML = '<br>';
+        block.parentNode.insertBefore(p, block.nextSibling);
+        mdPlaceCaret(p, true);
+        markDirty(); autoStage(300);
+      }
+      return;
+    }
+    const body = li.querySelector(':scope > span:last-child');
+    const txt = (body ? body.textContent : '').replace(/\u200b/g, '').trim();
+    if(e.key === 'Backspace'){
+      if(txt) return;                          // 行里还有字，正常删
+      e.preventDefault();
+      mdPlaceCaret(mdTaskUndo(li), false);
+      markDirty(); autoStage(300);
+      return;
+    }
+    if(e.shiftKey) return;                     // Shift+Enter 保留软换行
+    e.preventDefault();
+    if(!txt){                                  // 空待办按回车 = 结束待办
+      mdPlaceCaret(mdTaskUndo(li), true);
+    }else{
+      const ni = document.createElement('li');
+      ni.className = 'task';
+      ni.innerHTML = '<span class="cb"></span><span><br></span>';
+      li.parentNode.insertBefore(ni, li.nextSibling);
+      mdPlaceCaret(ni.lastElementChild, true);
+    }
+    markDirty(); autoStage(300);
+  });
+
+  /* 待办行的点击：点方框勾选/取消；点行内空白处把光标放到行尾（以前点了没光标） */
+  ed.addEventListener('click', e => {
+    const cb = e.target.closest ? e.target.closest('li.task > .cb') : null;
+    if(cb){
+      cb.parentElement.classList.toggle('done');
+      markDirty(); autoStage(300);
+      return;
+    }
+    const li = e.target.closest ? e.target.closest('li.task') : null;
+    if(!li) return;
+    const body = li.querySelector(':scope > span:last-child');
+    if(body && !body.contains(e.target)) mdPlaceCaret(body, false);
+  });
+
+  /* 切页签 / 关窗口前把没落盘的改动补写一次（按内容比对，重复调用不会重复写） */
+  const onHide = () => { if(editorDirty && document.body.contains(ed)) writeStage('已自动暂存'); };
+  window.addEventListener('beforeunload', onHide);
+  document.addEventListener('visibilitychange', onHide);
 
   /* 全屏写作：只隐藏左侧列表，不调系统全屏，退出时原样恢复 */
   const fullBtn = $('#neFull');
@@ -6547,6 +6878,9 @@ function openNoteEditor(note){
   });
 
   const close = () => {
+    clearTimeout(autoT);
+    window.removeEventListener('beforeunload', onHide);
+    document.removeEventListener('visibilitychange', onHide);
     if(editorDirty && !confirm('还有没保存的修改，确定放弃？')) return;
     editorDirty = false;
     dropNoteDraft(editingNoteId);          // 取消 = 连本机暂存一起丢弃
