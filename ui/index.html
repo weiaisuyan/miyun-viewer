@@ -3433,7 +3433,42 @@ function thumbEnqueue(img){
   THUMB_Q.q.push(img);
   thumbPump();
 }
+/* 批量取缩略图：一张一张发要排 10 轮 6 连接；先问一次 /api/thumbs，
+   服务端把已经缓存的图打包成 base64 一次回来（实测 18 张 8ms）。 */
+let THUMB_B = false;
+async function thumbBatch(){
+  if(THUMB_B || THUMB_Q.q.length < 5) return;
+  const take = [], keep = [];
+  while(THUMB_Q.q.length && take.length < 40){
+    const img = THUMB_Q.q.shift();
+    if(!img || !img.isConnected) continue;
+    if(img.dataset.thumbB){ keep.push(img); continue; }
+    const u = img.dataset.thumb || '';
+    const m = /[?&]id=([^&]+)/.exec(u);
+    if(m && u.indexOf('/api/thumb?') === 0) take.push([img, decodeURIComponent(m[1])]);
+    else keep.push(img);
+  }
+  THUMB_Q.q = keep.concat(THUMB_Q.q);
+  if(!take.length) return;
+  THUMB_B = true;
+  let hit = {};
+  try{
+    const r = await api('/api/thumbs?size=small&ids=' +
+      take.map(t => encodeURIComponent(t[1])).join(','));
+    hit = r.d || {};
+  }catch(_){}
+  const back = [];
+  for(const [img, mid] of take){
+    const u = hit[mid];
+    if(u && img.isConnected){ img.src = u; }
+    else if(img.isConnected){ img.dataset.thumbB = '1'; back.push(img); }
+  }
+  THUMB_B = false;
+  if(back.length) THUMB_Q.q = back.concat(THUMB_Q.q);
+  thumbPump();
+}
 function thumbPump(){
+  if(!THUMB_B && THUMB_Q.q.length >= 5) thumbBatch();
   while(THUMB_Q.run < THUMB_Q.lim && THUMB_Q.q.length){
     const img = THUMB_Q.q.shift();
     if(!img.isConnected){ continue; }
@@ -4938,15 +4973,30 @@ async function galFetchRange(sd, ed){
   if(gal.fetching) return;
   gal.fetching = true;
   const mySeq = gal.seq;
-  const got = [];
+  /* 小米取图接口是按张数计时的（实测约 10ms/张：30 张 0.7s、60 张 0.9s、200 张 1.8s，
+     跟报文大小无关）。原来一页 200 张、还要等所有页翻完才贴图，第一屏就得等一两秒。
+     现在一页 60 张，每页回来立刻贴上去，不等全部。 */
   try{
-    for(let page = 0; page < 12; page++){
+    let n = 0, oldest = null, complete = false;
+    for(let page = 0; page < 20; page++){
       const r = await api(`/api/items?album=${encodeURIComponent(gal.album)}`
-        + `&page=${page}&limit=200&sd=${sd}&ed=${ed}` + (gal.video ? '&video=1' : ''));
-      if(gal.seq !== mySeq) return;
+        + `&page=${page}&limit=30&sd=${sd}&ed=${ed}` + (gal.video ? '&video=1' : ''));
+      if(gal.seq !== mySeq){ gal.fetching = false; return; }
       const items = r.items || [];
-      for(let j = 0; j < items.length; j++) got.push(items[j]);
-      if(r.lastPage || !items.length) break;
+      if(!items.length){ complete = true; break; }
+      for(let j = 0; j < items.length; j++){
+        if(items[j].date){
+          const d = new Date(items[j].date);
+          const k = d.getFullYear() + String(d.getMonth() + 1).padStart(2, '0')
+            + String(d.getDate()).padStart(2, '0');
+          if(!oldest || k < oldest) oldest = k;
+        }
+      }
+      n += items.length;
+      galTakeItems(items);            // 每页回来就贴，不等全部
+      galPump();
+      if(r.lastPage){ complete = true; break; }
+      if(n >= 180) break;             // 一次最多拉 6 页，剩下的交给下一次滚动补
     }
   }catch(e){
     gal.fetching = false;
@@ -4954,8 +5004,10 @@ async function galFetchRange(sd, ed){
   }
   gal.fetching = false;
   if(gal.seq !== mySeq) return;
-  galAddRange(sd, ed);
-  galTakeItems(got);
+  /* 没拉完就只记到「已经取到的最旧那天」，剩下的日期留着下次继续补，
+     否则一次没取完却标记整段已覆盖，那些天会永远不出图 */
+  if(complete || !oldest) galAddRange(sd, ed);
+  else galAddRange(oldest, ed);
   galPump();
 }
 
