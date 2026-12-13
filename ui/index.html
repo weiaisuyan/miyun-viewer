@@ -5030,9 +5030,16 @@ function galIndexRange(lo, hi){
    另外合并滚动事件：同一帧里连发十几个 scroll 时只算一次窗口，避免滚动中反复量布局。 */
 function galPump(){
   const now = Date.now();
-  if(now - (gal.pumpAt || 0) >= 50){ gal.pumpAt = now; galWindow(); return; }
-  if(gal.raf) return;
-  gal.raf = setTimeout(() => { gal.raf = 0; gal.pumpAt = Date.now(); galWindow(); }, 50);
+  if(now - (gal.pumpAt || 0) >= 50){ gal.pumpAt = now; galWindow(); }
+  else if(!gal.raf){
+    gal.raf = setTimeout(() => { gal.raf = 0; gal.pumpAt = Date.now(); galWindow(); }, 50);
+  }
+  /* 再补一次延迟结算：刚进相簿时索引/布局可能晚一拍才稳定，
+     只跑一次窗口会扑空（表现是跳到远处一片空白，直到再滚一下才出图）。 */
+  clearTimeout(gal.late);
+  gal.late = setTimeout(() => {
+    if(TAB === 'gallery' && gal.idx) galWindow();
+  }, 200);
 }
 
 /* 视口里的空格先摆上占位卡片：日期条和图片位立刻有骨架，不是一块黑板 */
@@ -5621,6 +5628,9 @@ $('#content').addEventListener('scroll', () => {
 }, {passive:true});
 /* 滚动时重新按视口距离排缩略图：正看着的永远排最前 */
 $('#content').addEventListener('scroll', () => { if(TAB === 'gallery') thumbKick(); }, {passive:true});
+/* 相册补数走常驻监听：loadAlbum 里那句 c.onscroll 可能被别的页面重置掉，
+   一旦丢了，跳到远处就只剩空白（之前「刚打开相簿就拖到远处」正是这个）。 */
+$('#content').addEventListener('scroll', () => { if(TAB === 'gallery') galPump(); }, {passive:true});
 
 let _thumbPx = 0, _thumbKey = '';
 function thumbPx(){

@@ -1960,6 +1960,41 @@ def _heic_to_jpeg(data):
         return None
 
 
+def _warm_first_screen():
+    """启动后先把「首屏那两页」捂热：清单进内存缓存、缩略图解进磁盘。
+
+    用户点开相册的第一屏正好是「最近三天」这个区间，以前每次都要现场问小米
+    列表接口（约 0.9 秒）；这里提前跑一遍，点开就是命中。
+    """
+    try:
+        for _ in range(80):
+            if AUTH.get("ok") and APPKEYS:
+                break
+            time.sleep(3)
+        if not (AUTH.get("ok") and APPKEYS):
+            _pw("首屏预热跳过：一直没登录好")
+            return
+        today = datetime.date.today()
+        ed = today.strftime("%Y%m%d")
+        sd = (today - datetime.timedelta(days=3)).strftime("%Y%m%d")
+        t0 = time.time()
+        got = []
+        for page in (0, 1):
+            d = gallery_page_cached("0", page, 60, sd, ed)
+            got.extend((d or {}).get("items") or [])
+        todo = []
+        for it in got:
+            mid = str(it.get("id") or "")
+            if (mid and (it.get("thumbUrl") or "").startswith("/api/thumb")
+                    and not _thumb_ready(mid, "small") and _thumb_meta(mid, "small")):
+                todo.append(mid)
+        n = _gen_thumbs(todo, PREWARM_CONC, PREWARM_SEM) if todo else 0
+        _pw("首屏预热：清单 %d 张，缩略图解出 %d 张，共 %.0fms"
+            % (len(got), n, (time.time() - t0) * 1000))
+    except Exception as e:
+        _pw("首屏预热失败：%s %s" % (type(e).__name__, e))
+
+
 def full_cache_path(mid):
     """原图磁盘缓存位置（cache/full/<id>.jpg）——界面也要用它判断「这张已经存过了」。"""
     return os.path.join(CACHE_DIR, "full", re.sub(r"\W", "_", str(mid)) + ".jpg")
@@ -2372,7 +2407,12 @@ def album_display_name(nm):
     return nm
 
 
-def list_albums():
+ALBUMS_DISK = os.path.join(CACHE_DIR, "albums.json")
+_ALB_MEM = {"at": 0.0, "data": None}
+_ALB_LOCK = threading.Lock()
+
+
+def _albums_fetch():
     res = api_get("/gallery/user/album/list", pageNum=0, pageSize=50,
                   isShared="false", numOfThumbnails=1)
     out = []
@@ -2417,6 +2457,65 @@ def list_albums():
         if len(x["ids"]) > 1:
             x["mergedFrom"] = len(x["ids"])
     return out
+
+
+def _albums_save(data):
+    try:
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        tmp = ALBUMS_DISK + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"at": int(time.time()), "albums": data}, f, ensure_ascii=False)
+        os.replace(tmp, ALBUMS_DISK)
+    except Exception:
+        pass
+
+
+def _albums_refresh_bg():
+    """后台把相簿列表重拉一遍，界面先用旧的那份。"""
+    def work():
+        try:
+            data = _albums_fetch()
+            if data:
+                _albums_save(data)
+                with _ALB_LOCK:
+                    _ALB_MEM["data"] = data
+                    _ALB_MEM["at"] = time.time()
+        except Exception:
+            pass
+    threading.Thread(target=work, daemon=True).start()
+
+
+def list_albums(force=False):
+    """相簿列表：内存 10 分钟 → 磁盘（秒出，超过 1 小时后台刷新）→ 实时拉。
+
+    以前每次启动第一屏都要等小米列表接口 0.36 秒，现在读磁盘就是 0。
+    过期也不阻塞：先把旧列表还给界面，后台再换新的。
+    """
+    now = time.time()
+    with _ALB_LOCK:
+        if not force and _ALB_MEM["data"] and now - _ALB_MEM["at"] < 600:
+            return _ALB_MEM["data"]
+    if not force:
+        try:
+            with open(ALBUMS_DISK, "r", encoding="utf-8") as f:
+                obj = json.load(f)
+            data = obj.get("albums") or []
+            if data:
+                with _ALB_LOCK:
+                    _ALB_MEM["data"] = data
+                    _ALB_MEM["at"] = now
+                if now - float(obj.get("at") or 0) > 3600:
+                    _albums_refresh_bg()
+                return data
+        except Exception:
+            pass
+    data = _albums_fetch()
+    if data:
+        _albums_save(data)
+        with _ALB_LOCK:
+            _ALB_MEM["data"] = data
+            _ALB_MEM["at"] = now
+    return data
 
 
 # ---------------------------------------------------------------- 逆地理编码
@@ -2629,8 +2728,13 @@ def gallery_page_cached(group_id, page, limit=60, start_date=None, end_date=None
         hit = _GP_CACHE.get(key)
         if hit and now - hit[0] < _GP_TTL:
             return hit[1]
-    data = gallery_page_indexed(group_id, page, limit, start_date, end_date,
-                                is_video=is_video)
+    if str(group_id) == "0":
+        data = gallery_page_indexed(group_id, page, limit, start_date, end_date,
+                                    is_video=is_video)
+    elif is_video:
+        data = None
+    else:
+        data = album_page_indexed(group_id, page, limit, start_date, end_date)
     if data is None:
         data = gallery_page(group_id, page, limit, start_date, end_date,
                             is_video=is_video)
@@ -2719,6 +2823,14 @@ def _ymd_span(sd, ed):
     return out
 
 
+def _ymd_prev(ymd):
+    try:
+        d = datetime.datetime.strptime(str(ymd), "%Y%m%d") - datetime.timedelta(days=1)
+        return d.strftime("%Y%m%d")
+    except Exception:
+        return str(ymd)
+
+
 def _dayidx_path(ymd):
     return os.path.join(DAYIDX_DIR, str(ymd) + ".json")
 
@@ -2762,33 +2874,216 @@ def _dayidx_get(ymd):
 
 
 def gallery_page_indexed(group_id, page, limit=60, sd=None, ed=None, is_video=False):
-    """用按天索引回答整段区间；缺一天就返回 None，让调用方走实时接口。"""
+    """用按天索引回答区间；缺一天就返回 None，让调用方走实时接口。
+
+    含「今天」的区间不再整段退实时：今天那一段照旧实时取（照片还在变），
+    今天之前的日子从索引拼。打开 App 的第一屏正好落在这个区间上，
+    以前每次都要等小米列表接口 0.9 秒，现在只剩今天那几十张的成本。
+    """
     if is_video or str(group_id) != "0" or not sd or not ed:
         return None
-    if str(ed) >= time.strftime("%Y%m%d"):     # 今天的照片还在变，不查索引
-        return None
-    days = _ymd_span(sd, ed)
-    if not days:
+    page, limit = int(page), int(limit)
+    today = time.strftime("%Y%m%d")
+    live = None
+    if str(ed) >= today:
+        if str(sd) >= today:
+            return None                        # 整段都在今天：直接实时
+        old_days = _ymd_span(sd, _ymd_prev(today))
+        need = page * limit + limit
+        try:
+            live = gallery_page("0", 0, min(200, max(need, limit)), today, ed)
+        except Exception:
+            return None
+        if not live:
+            return None
+    else:
+        old_days = _ymd_span(sd, ed)
+    if not old_days:
         return None
     out = []
-    for d in days:
+    for d in old_days:
         b = _dayidx_get(d)
         if b is None:
-            return None
+            return None                        # 缺一天就整段退实时，绝不拼半个结果
         out.extend(b)
     gone = _idx_gone_load()
     if gone:
         out = [x for x in out if str(x.get("id")) not in gone]
     out.sort(key=lambda x: -(x.get("date") or 0))
-    start = int(page) * int(limit)
-    part = out[start:start + int(limit)]
+    if live is not None:
+        live_items = [x for x in (live.get("items") or [])
+                      if str(x.get("id")) not in gone]
+        if live_items:
+            out = sorted(live_items + out, key=lambda x: -(x.get("date") or 0))
+        more_live = not live.get("lastPage")
+    else:
+        more_live = False
+    start = page * limit
+    if start >= len(out) and more_live:
+        return None                            # 还没翻到今天那段的结尾：交给实时接口
+    part = out[start:start + limit]
     for it in part:                            # 随本地缓存变，取回时现算
         try:
             it["fullCached"] = os.path.exists(full_cache_path(it.get("id")))
         except Exception:
             pass
-    return {"items": part, "page": int(page),
-            "lastPage": start + int(limit) >= len(out)}
+    return {"items": part, "page": page,
+            "lastPage": (start + limit >= len(out)) and not more_live}
+
+
+# ---------- 单本相簿的清单索引 ----------
+# 「全部照片」有按天索引，单本相簿（相机/截屏…）没有，每次翻页都要问小米列表接口
+# （60 张 ≈ 0.9 秒）。这里把整本相簿的清单按 id+日期存一份到磁盘，翻页直接切片。
+# 新鲜度靠两层：① 每 24 小时整本重建 ② 超过 60 秒就后台补一次第一页（新拍的照片）。
+ALBUMIDX_DIR = os.path.join(CACHE_DIR, "albumidx")
+ALBUMIDX_TTL = 24 * 3600
+ALBUMIDX_HEAD_TTL = 60
+_ALB_BUILDING = set()
+_ALB_BLK = threading.Lock()
+_ALB_LIST = {"key": None, "rows": None, "at": 0.0}
+
+
+def _albumidx_rows(gid, obj):
+    """把清单预先配上日期并留在内存：每次翻页不再逐条转时间戳。"""
+    key = (str(gid), int(obj.get("at") or 0), len(obj.get("items") or []))
+    with _ALB_BLK:
+        if _ALB_LIST["key"] == key and time.time() - _ALB_LIST["at"] < 600:
+            return _ALB_LIST["rows"]
+    rows = [(_ymd_of(x.get("date")) or "", x) for x in (obj.get("items") or [])]
+    with _ALB_BLK:
+        _ALB_LIST.update(key=key, rows=rows, at=time.time())
+    return rows
+
+
+def _albumidx_path(gid):
+    return os.path.join(ALBUMIDX_DIR, re.sub(r"\W", "_", str(gid)) + ".json")
+
+
+def _albumidx_load(gid):
+    try:
+        with open(_albumidx_path(gid), "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def _albumidx_save(gid, obj):
+    try:
+        os.makedirs(ALBUMIDX_DIR, exist_ok=True)
+        p = _albumidx_path(gid)
+        tmp = p + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(obj, f, ensure_ascii=False)
+        os.replace(tmp, p)
+        return True
+    except Exception:
+        return False
+
+
+def _album_count_hint(gid):
+    """相簿应有几张：用来判断清单是不是建残了。"""
+    try:
+        for a in list_albums():
+            if str(a.get("id")) == str(gid):
+                return int(a.get("count") or 0)
+    except Exception:
+        pass
+    return 0
+
+
+def _albumidx_refresh_head(gid):
+    """只补第一页（最新 60 张），把新拍的照片并进清单。"""
+    try:
+        today = time.strftime("%Y%m%d")
+        r = gallery_page(gid, 0, 60, "20000101", today)
+        new = r.get("items") or []
+        if not new:
+            return
+        obj = _albumidx_load(gid) or {"items": [], "at": 0}
+        old = obj.get("items") or []
+        seen = set(str(x.get("id")) for x in new)
+        merged = new + [x for x in old if str(x.get("id")) not in seen]
+        obj["items"] = merged
+        obj["at"] = int(time.time())
+        _albumidx_save(gid, obj)
+    except Exception:
+        pass
+
+
+def _albumidx_build(gid):
+    """整本重建。后台线程跑，前台照常用旧清单或实时接口。"""
+    with _ALB_BLK:
+        if gid in _ALB_BUILDING:
+            return
+        _ALB_BUILDING.add(gid)
+    try:
+        today = time.strftime("%Y%m%d")
+        items = []
+        for page in range(0, 80):
+            while _fg_busy(1.0):
+                time.sleep(0.6)
+            try:
+                r = gallery_page(gid, page, 200, "20000101", today)
+            except Exception as e:
+                _pw("相簿索引 %s 第 %d 页失败：%s" % (gid, page, e))
+                return
+            batch = r.get("items") or []
+            if not batch:
+                break
+            items.extend(batch)
+            if r.get("lastPage"):
+                break
+            time.sleep(0.2)
+        if not items:
+            return
+        seen, uniq = set(), []
+        for x in items:
+            mid = str(x.get("id") or "")
+            if mid and mid not in seen:
+                seen.add(mid)
+                uniq.append(x)
+        uniq.sort(key=lambda x: -(x.get("date") or 0))
+        _albumidx_save(gid, {"at": int(time.time()), "items": uniq})
+        _pw("相簿索引 %s：%d 张" % (gid, len(uniq)))
+    finally:
+        with _ALB_BLK:
+            _ALB_BUILDING.discard(gid)
+
+
+def album_page_indexed(gid, page, limit=60, sd=None, ed=None):
+    """单本相簿用磁盘清单回答；没有清单就先让实时接口答，同时后台建。"""
+    if not sd or not ed:
+        return None
+    obj = _albumidx_load(gid)
+    hint = _album_count_hint(gid)
+    if not obj or not obj.get("items"):
+        threading.Thread(target=_albumidx_build, args=(gid,), daemon=True).start()
+        return None
+    items = obj.get("items") or []
+    if hint and len(items) < hint * 0.9:        # 建残了：别用它，重建
+        threading.Thread(target=_albumidx_build, args=(gid,), daemon=True).start()
+        return None
+    age = time.time() - float(obj.get("at") or 0)
+    if age > ALBUMIDX_TTL:
+        threading.Thread(target=_albumidx_build, args=(gid,), daemon=True).start()
+    elif age > ALBUMIDX_HEAD_TTL:
+        threading.Thread(target=_albumidx_refresh_head, args=(gid,), daemon=True).start()
+    gone = _idx_gone_load()
+    rows = _albumidx_rows(gid, obj)
+    if gone:
+        rows = [(d, x) for d, x in rows if str(x.get("id")) not in gone]
+    part = [x for d, x in rows if sd <= d <= ed]
+    start = int(page) * int(limit)
+    if start >= len(part):
+        return None                             # 清单里没有这一段：退实时
+    out = part[start:start + int(limit)]
+    for it in out:
+        try:
+            it["fullCached"] = os.path.exists(full_cache_path(it.get("id")))
+        except Exception:
+            pass
+    return {"items": out, "page": int(page),
+            "lastPage": start + int(limit) >= len(part)}
 
 
 # 时间轴月份分布的磁盘缓存：探测一次 16 秒，不可能每次打开都重算
@@ -6382,6 +6677,7 @@ def main():
     threading.Thread(target=_keepalive_loop, daemon=True).start()
     threading.Thread(target=_prewarm_timeline, daemon=True).start()
     threading.Thread(target=_prewarm_todos, daemon=True).start()
+    threading.Thread(target=_warm_first_screen, daemon=True).start()
     if os.environ.get("MIYUN_PREWARM", "1") != "0":      # 调试/实测时可关掉
         threading.Thread(target=_prewarm_thumbs, daemon=True).start()
     threading.Thread(target=_cache_gc_loop, daemon=True).start()
