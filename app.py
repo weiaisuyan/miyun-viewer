@@ -9,6 +9,7 @@
 启动：python app.py
 """
 import base64
+import datetime
 import json
 import os
 import re
@@ -27,6 +28,8 @@ import hashlib
 import io
 import mimetypes
 import shutil
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
 import requests
 
 # pywebview 只在「自己开窗口」时才需要。壳模式（--headless）下窗口由 WPF 壳负责，
@@ -1529,10 +1532,16 @@ def remember_meta(it, mid):
     META_LOCK.acquire()
     try:
         MEDIA_META[mid] = {
+            # 老照片（2019 前后）是明文直链：没有 thumbEncryptInfo，只有 thumbnailInfo.data。
+            # 这类要照样进本地缓存，否则它们永远绕过后端、每次自己去 CDN 拉，冷区就快不了。
             "small": {"enc": tei.get("smallThumbEncryptInfo"),
-                      "url": (it.get("thumbnailInfo") or {}).get("data")},
+                      "url": (it.get("thumbnailInfo") or {}).get("data")
+                             or (it.get("thumbnailInfo") or {}).get("url")},
             "large": {"enc": tei.get("largeThumbEncryptInfo"),
-                      "url": (it.get("bigThumbnailInfo") or {}).get("data")},
+                      "url": (it.get("bigThumbnailInfo") or {}).get("data")
+                             or (it.get("bigThumbnailInfo") or {}).get("url")
+                             or (it.get("thumbnailInfo") or {}).get("data")
+                             or (it.get("thumbnailInfo") or {}).get("url")},
             "full": {"enc": it.get("encryptInfo"),
                      "url": (it.get("thumbnailInfo") or {}).get("data"),
                      "id": it.get("id")},
@@ -1542,28 +1551,97 @@ def remember_meta(it, mid):
 
 
 META_LOCK = threading.Lock()
-# 缩略图同时最多解 6 张：一屏几十张一起下载+解密会把其它请求全拖慢
-THUMB_SEM = threading.Semaphore(6)
+# 缩略图并发：一屏几十张一起下载+解密会把其它请求全拖慢，所以要有上限。
+# 原来是死写的 6，冷区 60 张就要排 10 轮；现在可配置（MIYUN_THUMB_CONC），默认 8。
+THUMB_CONC = max(2, int(os.environ.get("MIYUN_THUMB_CONC") or 8))
+THUMB_SEM = threading.Semaphore(THUMB_CONC)
+# 后台预热用更低的并发，跟前台分开配额，谁也不占谁的
+PREWARM_CONC = max(1, int(os.environ.get("MIYUN_PREWARM_CONC") or 3))
+PREWARM_SEM = threading.Semaphore(PREWARM_CONC)
+
+# 前台有没有在为界面干活（/api/items、/api/thumb、/api/thumbs）。
+# 后台预热线程据此让路，滚动时不跟界面抢连接。
+_FG_AT = [0.0]
 
 
-def thumb_bytes(mid, size="small"):
-    """取缩略图（必要时下载+解密），带磁盘缓存。"""
+def _fg_touch():
+    _FG_AT[0] = time.time()
+
+
+def _fg_busy(sec=2.0):
+    return (time.time() - _FG_AT[0]) < sec
+
+
+# 缩略图下载走一条公共连接池：keep-alive 复用 TLS，省掉每张都重新握手
+_THUMB_HTTP = None
+_THUMB_HTTP_LOCK = threading.Lock()
+
+
+def _thumb_http():
+    global _THUMB_HTTP
+    if _THUMB_HTTP is not None:
+        return _THUMB_HTTP
+    with _THUMB_HTTP_LOCK:
+        if _THUMB_HTTP is None:
+            s = requests.Session()
+            s.trust_env = False
+            s.headers.update({"User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36")})
+            ad = requests.adapters.HTTPAdapter(
+                pool_connections=4,
+                pool_maxsize=THUMB_CONC + PREWARM_CONC + 6,
+                max_retries=1)
+            s.mount("https://", ad)
+            s.mount("http://", ad)
+            _THUMB_HTTP = s
+    return _THUMB_HTTP
+
+
+def _thumb_cache_path(mid, size="small"):
+    return os.path.join(CACHE_DIR, "thumbs",
+                        "%s_%s.jpg" % (re.sub(r"\W", "_", str(mid)), size))
+
+
+def _thumb_ready(mid, size="small"):
+    return os.path.exists(_thumb_cache_path(mid, size))
+
+
+def _thumb_meta(mid, size="small"):
+    """这个 id 这个尺寸能不能由后端取到：有直链就行，加密信息只决定要不要解密。
+
+    老照片是明文直链（没有 thumbEncryptInfo），也必须能走本地缓存，
+    否则永远是浏览器直连 CDN，慢且没法并行批量。
+    """
+    with META_LOCK:
+        meta = (MEDIA_META.get(str(mid)) or {}).get(size) or {}
+    return meta if meta.get("url") else None
+
+
+def thumb_bytes(mid, size="small", _sem=None):
+    """取缩略图（必要时下载+解密），带磁盘缓存。
+
+    _sem：并发信号量。前台用 THUMB_SEM，后台预热用 PREWARM_SEM，互不抢额度。
+    """
     cache_file = os.path.join(CACHE_DIR, "thumbs",
                               "%s_%s.jpg" % (re.sub(r"\W", "_", str(mid)), size))
     if os.path.exists(cache_file):
         cache_gc.touch(cache_file)          # 记一次「刚用过」，LRU 才不会误删
         with open(cache_file, "rb") as f:
             return f.read()
-    with META_LOCK:
-        meta = (MEDIA_META.get(str(mid)) or {}).get(size) or {}
-    if not meta.get("enc") or not meta.get("url"):
-        raise RuntimeError("这个尺寸没有加密信息")
+    meta = _thumb_meta(mid, size)
+    if not meta:
+        raise RuntimeError("这个尺寸拿不到地址")
     if os.path.exists(cache_file):          # 排队期间别人已经解好了
         with open(cache_file, "rb") as f:
             return f.read()
-    with THUMB_SEM:
-        blob = raw_get(meta["url"], timeout=120).content
-        data = decrypt_media(meta["enc"], blob)
+    with (_sem or THUMB_SEM):
+        if os.path.exists(cache_file):      # 排队期间又有人解好了，不必再下一次
+            with open(cache_file, "rb") as f:
+                return f.read()
+        blob = _thumb_http().get(meta["url"], timeout=60).content
+        # 老照片是明文直链，直接就是图片字节；只有带加密信息的才解密
+        data = decrypt_media(meta["enc"], blob) if meta.get("enc") else blob
         if size == "small" and len(data) > 250 * 1024:
             data = _shrink_thumb(data)          # 视频缩略图动辄 1.5 MB，网格扛不住
         os.makedirs(os.path.dirname(cache_file), exist_ok=True)
@@ -1572,16 +1650,17 @@ def thumb_bytes(mid, size="small"):
     return data
 
 
-def thumbs_batch(ids, size="small"):
-    """一次回多张缩略图：只回本地已经缓存的，没缓存的列在 miss 里。
+def thumbs_batch(ids, size="small", wait_ms=2500):
+    """一次回多张缩略图：本地有缓存的直接给，没缓存的**当场并行生成**。
 
-    浏览器对一个域名只开 6 个连接，一屏 60 张就要排 10 轮；合成一次请求后，
-    实测 18 张只要 8ms（每张约 26KB）。
+    以前没缓存的只列在 miss 里，让前端逐张再打 /api/thumb：
+    60 张就是 60 次往返、并发只有 6 → 冷区首屏实测 4 秒。
+    现在同一请求里并行生成（最多 THUMB_CONC 路，wait_ms 兜底），
+    40～60 张冷图通常 1 秒内就能一起回去。
     """
     out, miss = {}, []
     for mid in ids:
-        cf = os.path.join(CACHE_DIR, "thumbs",
-                          "%s_%s.jpg" % (re.sub(r"\W", "_", str(mid)), size))
+        cf = _thumb_cache_path(mid, size)
         if os.path.exists(cf):
             try:
                 cache_gc.touch(cf)
@@ -1592,7 +1671,235 @@ def thumbs_batch(ids, size="small"):
             except Exception:
                 pass
         miss.append(str(mid))
-    return {"d": out, "miss": miss}
+    if not miss:
+        return {"d": out, "miss": []}
+
+    _fg_touch()
+    todo = [m for m in miss if _thumb_meta(m, size)]
+    skipped = [m for m in miss if m not in todo]
+    if not todo:
+        return {"d": out, "miss": skipped}
+
+    deadline = time.time() + max(0.2, float(wait_ms) / 1000.0)
+    ex = ThreadPoolExecutor(max_workers=min(THUMB_CONC, len(todo)),
+                            thread_name_prefix="thumbbatch")
+    futs = {}
+    for m in todo:                       # 按前端给的顺序提交（近的在前）
+        futs[ex.submit(_thumb_b64, m, size)] = m
+    try:
+        for fu in as_completed(futs, timeout=max(0.2, deadline - time.time())):
+            m = futs[fu]
+            try:
+                out[m] = fu.result()
+            except Exception as e:
+                print("[缩略图] 批量生成失败 %s：%s %s" % (m, type(e).__name__, e))
+                skipped.append(m)
+            if time.time() > deadline:
+                break
+    except Exception:
+        pass                         # as_completed 超时：没出来的留在 miss 里
+    for fu, m in futs.items():
+        if not fu.done() or m not in out:
+            if m not in out:
+                skipped.append(m)
+    ex.shutdown(wait=False)          # 不等没跑完的；它们跑完会自己落盘
+    return {"d": out, "miss": [m for m in skipped if m not in out]}
+
+
+def _thumb_b64(mid, size="small", _sem=None):
+    return ("data:image/jpeg;base64,"
+            + base64.b64encode(thumb_bytes(mid, size, _sem=_sem)).decode("ascii"))
+
+
+def _gen_thumbs(ids, concurrency=3, sem=None):
+    """批量生成缩略图（后台预热用）：前台一忙就退让，不跟界面抢连接。"""
+    if not ids:
+        return 0
+    def one(mid):
+        try:
+            if _fg_busy(1.0):
+                time.sleep(0.6)
+            thumb_bytes(mid, "small", _sem=(sem or THUMB_SEM))
+            return 1
+        except Exception:
+            return 0
+    done = 0
+    fails = 0
+    ex = ThreadPoolExecutor(max_workers=max(1, concurrency),
+                            thread_name_prefix="thumbprewarm")
+    try:
+        for n in ex.map(one, ids):
+            done += n
+            fails = 0 if n else fails + 1
+            if fails >= 6:               # 连续失败多半是被限速了，先停手，别把号搞脏
+                print("[缩略图] 预热连续失败 %d 次，疑似限速，暂停这一批" % fails)
+                break
+    except Exception:
+        pass
+    ex.shutdown(wait=True)
+    return done
+
+
+PREWARM_STATE = os.path.join(CACHE_DIR, "prewarm.json")
+PREWARM_LOG = os.path.join(CACHE_DIR, "prewarm.log")
+
+
+def _pw(msg):
+    """预热专用日志：壳用 pythonw 启动，stdout 是黑洞，只能自己写文件。"""
+    try:
+        if os.path.getsize(PREWARM_LOG) > 512 * 1024:
+            os.replace(PREWARM_LOG, PREWARM_LOG + ".1")
+    except Exception:
+        pass
+    try:
+        with open(PREWARM_LOG, "a", encoding="utf-8") as f:
+            f.write("%s %s\n" % (time.strftime("%m-%d %H:%M:%S"), msg))
+    except Exception:
+        pass
+
+
+def _prewarm_load():
+    try:
+        with open(PREWARM_STATE, "r", encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def _prewarm_save(d):
+    try:
+        os.makedirs(os.path.dirname(PREWARM_STATE), exist_ok=True)
+        tmp = PREWARM_STATE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(d, f)
+        os.replace(tmp, PREWARM_STATE)
+    except Exception:
+        pass
+
+
+def _prewarm_thumbs():
+    """启动后把「全部照片」的缩略图在后台慢慢解进磁盘缓存。
+
+    冷区首屏慢的根因不是图大（平均 13KB），是「每张一次请求」：
+    60 张要排 10 轮。后台先解好，滚到哪里基本都命中缓存。
+
+    ⚠ 必须按**时间轴的日期窗口**取数，不能按 pageNum 翻页：
+    /gallery/user/galleries 的 pageNum 超过十几页就返回空，实测只能摸到约
+    4000 张（第一次就是这么写的，预热到 3600 张就停住了）。
+
+    进度存 cache/prewarm.json，重启从上次那一天接着走；走完一轮歇 6 小时再来
+    （新照片在最前面，顺带把被 LRU 清掉的补回来）。
+    """
+    try:
+        _pw("线程启动，等 20 秒让首屏/登录就绪")
+        time.sleep(20)                      # 先让首屏、登录、时间轴跑完
+        while True:
+            if not APPKEYS:
+                _pw("没有 appKey，等 30 秒再看")
+                time.sleep(30)
+                continue
+            try:
+                days = sorted(((gallery_timeline("0") or {}).get("days") or {}).keys(),
+                              reverse=True)
+            except Exception as e:
+                _pw("取时间轴失败：%s" % e)
+                time.sleep(600)
+                continue
+            days = [d for d in days if len(d) == 8 and d.isdigit()]
+            if not days:
+                _pw("时间轴是空的，等 10 分钟")
+                time.sleep(600)
+                continue
+
+            state = _prewarm_load()
+            since = str(state.get("ymd") or "")
+            done_before = bool(state.get("done"))
+            if since and since in days:
+                days = days[days.index(since):]      # 从上次那天接着往旧走
+            elif done_before:
+                # 首轮已经全量走过：之后每轮只补最近 90 天（新照片都在这儿），
+                # 不再每 6 小时把 1946 天重扫一遍去骚扰小米接口。
+                cutoff = (datetime.date.today()
+                          - datetime.timedelta(days=90)).strftime("%Y%m%d")
+                recent = [d for d in days if d >= cutoff]
+                days = recent or days[:1]
+                _pw("上次已全量走过：这轮只补最近 %d 天（%s 起）" % (len(days), days[0]))
+            _pw("开始：%d 天，从 %s 往旧走" % (len(days), days[0]))
+
+            gen = 0
+            idx_n = 0
+            i = 0
+            while i < len(days):
+                if _fg_busy(3.0):                    # 用户正在滚：先等，不抢带宽
+                    time.sleep(1.5)
+                    continue
+                window = days[i:i + 14]              # 一次取两周，少发请求
+                sd, ed = window[-1], window[0]       # startDate 是较旧的那天，endDate 较新
+                got = 0
+                n_item = 0
+                todo_n = 0
+                collected = []
+                complete = False
+                for page in range(0, 5):
+                    while _fg_busy(1.0):             # 前台正在取图：这一页先让路
+                        time.sleep(0.8)
+                    try:
+                        res = gallery_page("0", page, 200, sd, ed)      # 不用缓存版：缓存命中不会登记加密信息
+                    except Exception as e:
+                        _pw("取 %s~%s 第 %d 页失败：%s %s" % (sd, ed, page, type(e).__name__, e))
+                        break
+                    items = res.get("items") or []
+                    if not items:
+                        complete = True
+                        break
+                    collected.extend(items)
+                    n_item += len(items)
+                    todo = []
+                    for it in items:
+                        mid = str(it.get("id") or "")
+                        tu = it.get("thumbUrl") or ""
+                        if (mid and tu.startswith("/api/thumb")
+                                and not _thumb_ready(mid, "small")
+                                and _thumb_meta(mid, "small")):
+                            todo.append(mid)
+                    todo_n += len(todo)
+                    if todo:
+                        got += _gen_thumbs(todo, PREWARM_CONC, PREWARM_SEM)
+                    if res.get("lastPage"):
+                        complete = True
+                        break
+                    time.sleep(0.3)
+                # 清单按天落盘：整段取完才写（写半截会漏照片）
+                if complete:
+                    byday = {}
+                    ok = True
+                    for it in collected:
+                        d = _ymd_of(it.get("date"))
+                        if not d:                 # 时间戳坏了的条目：整段不写，交给实时接口
+                            ok = False
+                            break
+                        byday.setdefault(d, []).append(it)
+                    if ok:
+                        # 整段是空也照写：这代表这几天确实没照片。
+                        # 不写的话，任何跨到这几天的区间都会一直退回实时接口。
+                        for d in (_ymd_span(sd, ed) or []):
+                            if _dayidx_put(d, byday.get(d, [])):
+                                idx_n += 1
+                gen += got
+                _pw("窗口 %s~%s：%d 张，缺 %d 张，生成 %d 张，索引 %s"
+                    % (sd, ed, n_item, todo_n, got, "写入" if complete else "跳过"))
+                i += 14
+                _prewarm_save({"ymd": days[i] if i < len(days) else "",
+                               "done": done_before, "at": int(time.time())})
+                time.sleep(0.4)
+            _pw("一轮走完：新生成 %d 张，索引写入 %d 天" % (gen, idx_n))
+            _prewarm_save({"ymd": "", "done": True, "at": int(time.time())})
+            time.sleep(6 * 3600)
+    except Exception as e:
+        import traceback
+        _pw("线程异常：%s %s" % (type(e).__name__, e))
+        _pw(traceback.format_exc())
 
 
 def _shrink_thumb(data, max_w=480):
@@ -2251,10 +2558,13 @@ def _gallery_one(group_id, page, limit=60, start_date=None, end_date=None,
             "big": bg.get("data") or bg.get("url") or th.get("data") or th.get("url"),
             "enc": bool(it.get("encryptInfo")),
             # 有 appKey 就走本地解密代理，没有才退回直连（老照片本来就是明文）
-            "thumbUrl": ("/api/thumb?id=%s&size=small" % mid) if it.get("thumbEncryptInfo") and APPKEYS
-                        else (th.get("data") or th.get("url")),
-            "bigUrl": ("/api/thumb?id=%s&size=large" % mid) if it.get("thumbEncryptInfo") and APPKEYS
-                      else (bg.get("data") or bg.get("url") or th.get("data") or th.get("url")),
+            # 只要后端拿得到地址就走本地代理：加密的顺手解密，明文的直接缓存。
+            # 全走本地才有两个好处——批量一次回 60 张、跳新区域命中磁盘缓存。
+            "thumbUrl": ("/api/thumb?id=%s&size=small" % mid)
+                        if (th.get("data") or th.get("url")) else None,
+            "bigUrl": ("/api/thumb?id=%s&size=large" % mid)
+                      if (bg.get("data") or bg.get("url") or th.get("data") or th.get("url"))
+                      else None,
             "fullUrl": ("/api/full?id=%s" % mid) if (it.get("type") or "image") == "image" else None,
             # 原图已经在本地缓存里？界面据此直接出原图，不用再点一次「查看原图」
             "fullCached": os.path.exists(full_cache_path(mid)),
@@ -2319,13 +2629,166 @@ def gallery_page_cached(group_id, page, limit=60, start_date=None, end_date=None
         hit = _GP_CACHE.get(key)
         if hit and now - hit[0] < _GP_TTL:
             return hit[1]
-    data = gallery_page(group_id, page, limit, start_date, end_date,
-                        is_video=is_video)
+    data = gallery_page_indexed(group_id, page, limit, start_date, end_date,
+                                is_video=is_video)
+    if data is None:
+        data = gallery_page(group_id, page, limit, start_date, end_date,
+                            is_video=is_video)
     with _GP_LOCK:
         if len(_GP_CACHE) > 600:
             _GP_CACHE.clear()
         _GP_CACHE[key] = (now, data)
     return data
+
+
+# ---------- 每天的清单索引：跳新区域不再等小米列表接口 ----------
+# 小米清单接口按张计时（约 12ms/张，60 张 ≈ 0.7 秒），这段成本在我们够不着的地方。
+# 但清单本身是静态的：预热那一趟反正要逐天取一遍，顺手按天存到磁盘，
+# 之后任何日期区间都能本地拼出来 —— 列表请求从 0.7 秒降到几十毫秒。
+# 规矩：只回答"昨天及更早"的整段区间；缺任何一天就退回实时接口，绝不拼半个结果。
+DAYIDX_DIR = os.path.join(CACHE_DIR, "dayidx")
+# 索引有效期要足够长：预热首轮之后只补最近 90 天，老日子的桶不会有人再去刷。
+# 删除/移动的照片由 _gone.txt 立刻挡掉，所以这里可以放宽到一年多。
+DAYIDX_TTL = 400 * 86400
+DAYIDX_GONE = os.path.join(DAYIDX_DIR, "_gone.txt")
+IDX_LOCK = threading.Lock()
+_IDX_GONE = {"at": 0.0, "ids": set()}
+
+
+def _idx_gone_load():
+    """已删除/已移走的照片 id：索引里的旧条目要立刻不再出现。"""
+    with IDX_LOCK:
+        if _IDX_GONE["at"] and time.time() - _IDX_GONE["at"] < 30:
+            return _IDX_GONE["ids"]
+    ids = set()
+    try:
+        with open(DAYIDX_GONE, "r", encoding="utf-8") as f:
+            for line in f:
+                x = line.strip()
+                if x:
+                    ids.add(x)
+    except Exception:
+        pass
+    with IDX_LOCK:
+        _IDX_GONE["ids"] = ids
+        _IDX_GONE["at"] = time.time()
+    return ids
+
+
+def idx_note_removed(ids):
+    """删/移照片后清索引里的旧条目（只记 id，几十字节，以后回退实时也不会错）。"""
+    ids = [str(x) for x in (ids or []) if x]
+    if not ids:
+        return
+    try:
+        os.makedirs(DAYIDX_DIR, exist_ok=True)
+        with open(DAYIDX_GONE, "a", encoding="utf-8") as f:
+            for x in ids:
+                f.write(x + "\n")
+    except Exception:
+        pass
+    with IDX_LOCK:
+        _IDX_GONE["at"] = 0.0
+
+
+def _ymd_of(ts):
+    """时间戳 → YYYYMMDD。注意小米给的是**毫秒**（1707370420000），别当秒用。"""
+    try:
+        n = int(ts)
+        if n > 10 ** 11:
+            n //= 1000
+        return time.strftime("%Y%m%d", time.localtime(n))
+    except Exception:
+        return ""
+
+
+def _ymd_span(sd, ed):
+    """sd/ed（YYYYMMDD，含两端）→ 从新到旧的每一天。"""
+    try:
+        a = datetime.datetime.strptime(str(sd), "%Y%m%d")
+        b = datetime.datetime.strptime(str(ed), "%Y%m%d")
+    except Exception:
+        return None
+    if b < a:
+        a, b = b, a
+    out = []
+    d = b
+    while d >= a and len(out) < 4000:
+        out.append(d.strftime("%Y%m%d"))
+        d -= datetime.timedelta(days=1)
+    return out
+
+
+def _dayidx_path(ymd):
+    return os.path.join(DAYIDX_DIR, str(ymd) + ".json")
+
+
+def _dayidx_put(ymd, items):
+    """存一天；空天也存（代表这天确实没照片），否则整段区间会一直退实时。"""
+    meta = {}
+    with META_LOCK:
+        for it in items:
+            m = MEDIA_META.get(str(it.get("id")))
+            if m:
+                meta[str(it.get("id"))] = m
+    try:
+        os.makedirs(DAYIDX_DIR, exist_ok=True)
+        p = _dayidx_path(ymd)
+        tmp = p + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"t": int(time.time()), "items": items, "meta": meta},
+                      f, ensure_ascii=False)
+        os.replace(tmp, p)
+        return True
+    except Exception:
+        return False
+
+
+def _dayidx_get(ymd):
+    try:
+        with open(_dayidx_path(ymd), "r", encoding="utf-8") as f:
+            obj = json.load(f)
+        if time.time() - float(obj.get("t") or 0) > DAYIDX_TTL:
+            return None
+        meta = obj.get("meta") or {}
+        if meta:
+            with META_LOCK:
+                for mid, m in meta.items():
+                    if mid not in MEDIA_META:
+                        MEDIA_META[mid] = m
+        return obj.get("items") or []
+    except Exception:
+        return None
+
+
+def gallery_page_indexed(group_id, page, limit=60, sd=None, ed=None, is_video=False):
+    """用按天索引回答整段区间；缺一天就返回 None，让调用方走实时接口。"""
+    if is_video or str(group_id) != "0" or not sd or not ed:
+        return None
+    if str(ed) >= time.strftime("%Y%m%d"):     # 今天的照片还在变，不查索引
+        return None
+    days = _ymd_span(sd, ed)
+    if not days:
+        return None
+    out = []
+    for d in days:
+        b = _dayidx_get(d)
+        if b is None:
+            return None
+        out.extend(b)
+    gone = _idx_gone_load()
+    if gone:
+        out = [x for x in out if str(x.get("id")) not in gone]
+    out.sort(key=lambda x: -(x.get("date") or 0))
+    start = int(page) * int(limit)
+    part = out[start:start + int(limit)]
+    for it in part:                            # 随本地缓存变，取回时现算
+        try:
+            it["fullCached"] = os.path.exists(full_cache_path(it.get("id")))
+        except Exception:
+            pass
+    return {"items": part, "page": int(page),
+            "lastPage": start + int(limit) >= len(out)}
 
 
 # 时间轴月份分布的磁盘缓存：探测一次 16 秒，不可能每次打开都重算
@@ -4744,6 +5207,7 @@ class Handler(BaseHTTPRequestHandler):
             if u.path == "/api/album_delete_state":
                 return self._json(ALBUM_DEL_JOBS.get(q.get("job")) or {})
             if u.path == "/api/items":
+                _fg_touch()                  # 用户在翻页：后台预热让路
                 return self._json(gallery_page_cached(q.get("album", "0"),
                                                        int(q.get("page", 0)),
                                                        int(q.get("limit", 60)),
@@ -4824,10 +5288,19 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(img)
                 return
             if u.path == "/api/thumb":
+                _fg_touch()
                 try:
                     img = thumb_bytes(q["id"], q.get("size", "small"))
                 except Exception as e:
                     print("[缩略图] %s 解密失败：%s" % (q.get("id"), e))
+                    # 兜底：后端这条路走不通，直接把原始直链甩给浏览器，别让格子空着
+                    m = _thumb_meta(q["id"], q.get("size", "small"))
+                    if m and m.get("url"):
+                        self.send_response(302)
+                        self.send_header("Location", m["url"])
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
                     return self._send(404, b"", "text/plain")
                 hdr = {"Cache-Control": "max-age=86400"}
                 self.send_response(200)
@@ -5909,6 +6382,8 @@ def main():
     threading.Thread(target=_keepalive_loop, daemon=True).start()
     threading.Thread(target=_prewarm_timeline, daemon=True).start()
     threading.Thread(target=_prewarm_todos, daemon=True).start()
+    if os.environ.get("MIYUN_PREWARM", "1") != "0":      # 调试/实测时可关掉
+        threading.Thread(target=_prewarm_thumbs, daemon=True).start()
     threading.Thread(target=_cache_gc_loop, daemon=True).start()
 
     if headless:

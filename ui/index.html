@@ -3534,10 +3534,10 @@ function thumbPump(){
   });
   list.sort((a, b) => a[0] - b[0]);
   const far = vh * 2;
-  /* 已经缓存的先批量要一次（只取最近 40 张，每张只试一次） */
+  /* 已经缓存的先批量要一次（服务端会并行解冷图，所以一次要 60 张，凑满一屏） */
   if(!THUMB.batch && THUMB.run === 0){
     const ids = [];
-    for(let i = 0; i < list.length && ids.length < 40; i++){
+    for(let i = 0; i < list.length && ids.length < 60; i++){
       const d = list[i][0], img = list[i][1];
       if(d > far || img.dataset.thumbB) continue;
       const u = img.dataset.thumb;
@@ -5138,8 +5138,8 @@ async function galFetchRange(sd, ed){
   /* 小米取图接口是按张数计时的（实测约 10ms/张：30 张 0.7s、60 张 0.9s、200 张 1.8s，
      跟报文大小无关）。一页 30 张要翻 10 轮才够一屏，所以改成 60 张一页、
      每页回来立刻贴，不再等全部翻完。 */
+  let n = 0, oldest = null, complete = false;
   try{
-    let n = 0, oldest = null, complete = false;
     for(let page = 0; page < 8; page++){
       const r = await api(`/api/items?album=${encodeURIComponent(myAlbum)}`
         + `&page=${page}&limit=60&sd=${sd}&ed=${ed}` + (myVideo ? '&video=1' : ''));
@@ -5638,7 +5638,8 @@ function cardHTML(it){
   const isVid = it.type==='video';
   return `<div class="card${sel.has(it.id)?' sel':''}" data-key="${esc(it.id)}" tabindex="0">
     <div class="ph"></div>
-    ${it.thumbUrl?`<img decoding="async" data-thumb="${esc(it.thumbUrl)}" alt=""
+    ${it.thumbUrl?`<img decoding="async" data-thumb="${esc(it.thumbUrl)}"${
+        it.thumb && it.thumb!==it.thumbUrl ? ` data-dir="${esc(it.thumb)}"` : ''} alt=""
         draggable="true" onload="imgOk(this)" onerror="imgFail(this)">`:''}
     ${isVid?`<span class="vt">${ICO('i-play','fill')}视频${it.dur? ' '+fmtClock(it.dur) : ''}</span>`:''}
     <span class="tick" role="checkbox" aria-checked="${sel.has(it.id)}" title="选择">${ICO('i-check')}</span>
@@ -5753,6 +5754,15 @@ function imgOk(img){
   const bad=img.parentNode.querySelector('.imgfail'); if(bad) bad.remove();
 }
 function imgFail(img){
+  /* 后端代理这条路先失败一次，别急着报错：换成小米原始直链再试一次。
+     现在缩略图全走 /api/thumb，后端要是没登录/进程没起来，没有这条回退就整屏空卡。 */
+  const dir = img.dataset.dir;
+  if(dir && img.dataset.fb !== '1' && (img.getAttribute('src') || '').indexOf('/api/thumb') >= 0){
+    img.dataset.fb = '1';
+    img.classList.remove('ready');
+    img.setAttribute('src', dir);
+    return;
+  }
   img.style.display='none';
   const card=img.parentNode;
   const ph=card.querySelector('.ph');
