@@ -2720,7 +2720,15 @@ _GP_TTL = 1800
 
 
 def gallery_page_cached(group_id, page, limit=60, start_date=None, end_date=None,
-                        is_video=False):
+                        is_video=False, nocache=False):
+    """nocache=1：给前端「某天张数对不上索引」的补数用。
+
+    按天清单/相簿清单可能比时间轴晚一拍（预热重建、新照片刚落进来），而
+    _GP_CACHE 还会把那份短清单钉住 30 分钟。补数必须绕开这两层，直接问实时接口。
+    """
+    if nocache:
+        return gallery_page(group_id, page, limit, start_date, end_date,
+                            is_video=is_video)
     key = "|".join((str(group_id), str(page), str(limit), str(start_date or ""),
                     str(end_date or ""), "1" if is_video else "0"))
     now = time.time()
@@ -5507,7 +5515,8 @@ class Handler(BaseHTTPRequestHandler):
                                                        int(q.get("page", 0)),
                                                        int(q.get("limit", 60)),
                                                        q.get("sd"), q.get("ed"),
-                                                       is_video=(q.get("video") == "1")))
+                                                       is_video=(q.get("video") == "1"),
+                                                       nocache=(q.get("nocache") == "1")))
             if u.path == "/api/thumbs":
                 ids = [x for x in (q.get("ids") or "").split(",") if x]
                 return self._json(thumbs_batch(ids[:120], q.get("size") or "small"))

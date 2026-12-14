@@ -4714,8 +4714,10 @@ const gal = {
   filled: new Set(),    // 已经灌过卡片的 'YYYYMMDD'
   ranges: [],           // 已成功取过数的日期区间 [[lo, hi], ...]（'YYYYMMDD'）
   fetching: 0,          // 正在跑的区间请求数（最多 2 段并行）
-  fetchq: [],           // 排队中的区间请求 [{k,sd,ed}]
-  inflight: new Map(),  // 正在请求中的区间 key -> {sd,ed}，防止同一段重复发
+  fetchq: [],           // 排队中的区间请求 [{k,sd,ed,live}]
+  inflight: new Map(),  // 正在请求中的区间 key -> {sd,ed,live}，防止同一段重复发
+  short: new Map(),     // 'YYYYMMDD' -> 已补取次数（实际张数 < 索引张数）
+  shortT: new Map(),    // 'YYYYMMDD' -> 补取定时器（同一天只排一个）
   pumpAt: 0,            // galPump 上次真正执行的时间（合并滚动事件用）
   dayItems: new Map(),  // 'YYYYMMDD' -> items[]（重画占位块时贴回，不再请求）
   items: new Map(),     // id -> item
@@ -4884,7 +4886,7 @@ async function revalidateGalIndex(id, seq){
      不再整本清空重画（那样切回相册又要闪一遍骨架）。 */
   const oldN = new Map((old.days || []).map(d => [d.ymd, d.n]));
   for(const d of idx.days){
-    if(oldN.get(d.ymd) !== d.n) gal.dayItems.delete(d.ymd);
+    if(oldN.get(d.ymd) !== d.n){ gal.dayItems.delete(d.ymd); gal.short.delete(d.ymd); }
   }
   gal.idx = idx;
   gal.filled = new Set();
@@ -5101,13 +5103,49 @@ function galWindow(){
     }
     if(s >= 0 && D[e] && D[s]) galQueueFetch(D[e].ymd, D[s].ymd);
   }
+  /* 某天实际取到的张数比索引少：多半是后台按天清单还停在旧版本（启动预热/相簿索引重建
+     与首次取数抢跑，或新照片刚同步进来）。这时日期块高度按索引算、卡片却只有几张，
+     界面上就是一大片空白；而这一段已被标成「取过」，滚动也不会再补。
+     处置：限次绕过缓存重取这一天；重取后仍少（索引本身多算），把块高改成实际张数。 */
+  for(let i = i0; i <= i1; i++){
+    const d = D[i];
+    if(!galCovered(d.ymd)) continue;
+    const got = (gal.dayItems.get(d.ymd) || []).length;
+    if(!got) continue;
+    if(got >= d.n){ gal.short.delete(d.ymd); continue; }
+    const tries = gal.short.get(d.ymd) || 0;
+    if(tries >= 2){ galAcceptShort(d.ymd, i, got); continue; }
+    if(gal.shortT.has(d.ymd)) continue;
+    let busy = false;
+    gal.inflight.forEach(iv => { if(iv.sd === d.ymd && iv.ed === d.ymd) busy = true; });
+    if(busy) continue;
+    gal.short.set(d.ymd, tries + 1);
+    gal.shortT.set(d.ymd, setTimeout(() => {
+      gal.shortT.delete(d.ymd);
+      if(TAB !== 'gallery' || !gal.idx || !gal.byYmd.get(d.ymd)) return;
+      galQueueFetch(d.ymd, d.ymd, true);       // 跳过页面缓存与按天清单
+    }, tries ? 4000 : 1500));
+  }
+}
+
+/* 补取也没补回来：以实际张数为准改块高并重排，宁可块矮也不留空白。
+   只改当前索引里这一天，不动缓存；下次时间轴刷新如果张数变了会重新走一遍。 */
+function galAcceptShort(ymd, i, got){
+  const d = gal.idx && gal.idx.days && gal.idx.days[i];
+  if(!d || d.ymd !== ymd || !got || got >= d.n) return;
+  d.n = got;
+  gal.short.delete(ymd);
+  const c = $('#content');
+  const top0 = c ? c.scrollTop : 0;
+  galRelayout();
+  if(c) c.scrollTop = top0;
 }
 
 /* 取数队列：可见段和预取段可以并行（最多 2 段），排进来就按顺序跑；
    同一段不重复排（滚回去再滚回来不会把同一个区间反复请求）。 */
-function galQueueFetch(sd, ed){
+function galQueueFetch(sd, ed, live){
   if(!sd || !ed) return;
-  const k = sd + '|' + ed;
+  const k = sd + '|' + ed + (live ? '|L' : '');
   if(gal.inflight.has(k)) return;
   /* 已经有一段更大的区间在跑，就不用再排这一小段 */
   if(gal.inflight.size){
@@ -5119,7 +5157,7 @@ function galQueueFetch(sd, ed){
     const x = gal.fetchq[i];
     if(x.k === k || (x.sd <= sd && x.ed >= ed)) return;   // 已经排了覆盖它的区间
   }
-  gal.fetchq.push({k, sd, ed});
+  gal.fetchq.push({k, sd, ed, live: !!live});
   galFetchTick();
 }
 
@@ -5133,11 +5171,11 @@ function galFetchTick(){
       gal.fetching = Math.max(0, gal.fetching - 1);
       setTimeout(galFetchTick, 0);
     };
-    galFetchRange(job.sd, job.ed).then(done, done);
+    galFetchRange(job.sd, job.ed, job.live).then(done, done);
   }
 }
 
-async function galFetchRange(sd, ed){
+async function galFetchRange(sd, ed, live){
   const mySeq = gal.seq;
   /* 相簿/视频态在请求开始时就钉住：中途换相簿（seq 变了）不会把上一本的日期
      区间套到新相簿上，也不会把结果写进新相簿的状态里 */
@@ -5149,7 +5187,8 @@ async function galFetchRange(sd, ed){
   try{
     for(let page = 0; page < 8; page++){
       const r = await api(`/api/items?album=${encodeURIComponent(myAlbum)}`
-        + `&page=${page}&limit=60&sd=${sd}&ed=${ed}` + (myVideo ? '&video=1' : ''));
+        + `&page=${page}&limit=60&sd=${sd}&ed=${ed}` + (myVideo ? '&video=1' : '')
+        + (live ? '&nocache=1' : ''));
       if(gal.seq !== mySeq) return;
       const items = r.items || [];
       if(!items.length){ complete = true; break; }
@@ -5310,6 +5349,7 @@ async function loadAlbum(id, opts){
   gal.idx = null; gal.byYm = new Map(); gal.byYmd = new Map(); gal.cells = [];
   gal.dayH = []; gal.dayOff = []; gal.total = 0;
   gal.filled = new Set(); gal.ranges = [];
+  gal.short = new Map(); gal.shortT.forEach(t => clearTimeout(t)); gal.shortT = new Map();
   gal.fetching = 0; gal.fetchq = []; gal.pumpAt = 0;   // 换相簿：清掉排队和并行计数
   gal.dayItems = new Map(); gal.items = new Map(); gal.order = [];
   gal.flowDay = null; gal.flowEl = null;
