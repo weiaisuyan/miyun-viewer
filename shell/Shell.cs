@@ -4,6 +4,7 @@ using System.IO;
 using System.Net;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
@@ -17,19 +18,56 @@ using Microsoft.Web.WebView2.Wpf;
 [assembly: System.Reflection.AssemblyTitle("小米云查看器")]
 [assembly: System.Reflection.AssemblyProduct("miyun-viewer")]
 [assembly: System.Reflection.AssemblyCompany("weiaisuyan")]
-[assembly: System.Reflection.AssemblyVersion("1.3.16.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.3.16.0")]
+[assembly: System.Reflection.AssemblyVersion("1.3.17.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.3.17.0")]
 
 namespace Miyun
 {
     public class App : Application
     {
+        static Mutex singleMutex;
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        static extern IntPtr FindWindow(string lpClassName, string lpWindowName);
+
+        [DllImport("user32.dll")]
+        static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+        [DllImport("user32.dll")]
+        static extern bool SetForegroundWindow(IntPtr hWnd);
+
         [STAThread]
         public static void Main()
         {
+            // 单实例：重复打开不再启动第二个后端（第二个后端会抢同一个 backend.log 而失败）
+            bool createdNew;
+            singleMutex = new Mutex(true, @"Local\MiyunViewer.Shell.1", out createdNew);
+            if (!createdNew)
+            {
+                ActivateExistingWindow();
+                return;
+            }
+
             var app = new App();
             app.ShutdownMode = ShutdownMode.OnMainWindowClose;
             app.Run(new ShellWindow());
+            GC.KeepAlive(singleMutex);
+        }
+
+        static void ActivateExistingWindow()
+        {
+            // 已有实例可能还在启动中，最多等 3 秒找窗口
+            for (int i = 0; i < 10; i++)
+            {
+                IntPtr h = FindWindow(null, "小米云");
+                if (h != IntPtr.Zero)
+                {
+                    ShowWindow(h, 9);          // SW_RESTORE
+                    SetForegroundWindow(h);
+                    return;
+                }
+                Thread.Sleep(300);
+            }
         }
     }
 
@@ -54,6 +92,88 @@ namespace Miyun
         readonly TextBlock maxGlyph = new TextBlock();
         Process backend;
         int port;
+
+        /* ---------- 后端随壳退出：作业对象（Job Object） ----------
+           壳正常关闭、崩溃、被任务管理器强杀时，进程句柄都会被系统回收；
+           把后端挂进带 KILL_ON_JOB_CLOSE 的作业后，后端进程树会被连带结束，
+           不会留下孤儿进程锁住 backend.log。 */
+        IntPtr jobHandle;
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern IntPtr CreateJobObject(IntPtr lpJobAttributes, string lpName);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool SetInformationJobObject(IntPtr hJob, int infoClass, IntPtr lpInfo, uint cbInfo);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool AssignProcessToJobObject(IntPtr hJob, IntPtr hProcess);
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct JOBOBJECT_BASIC_LIMIT_INFORMATION
+        {
+            public long PerProcessUserTimeLimit;
+            public long PerJobUserTimeLimit;
+            public uint LimitFlags;
+            public UIntPtr MinimumWorkingSetSize;
+            public UIntPtr MaximumWorkingSetSize;
+            public uint ActiveProcessLimit;
+            public UIntPtr Affinity;
+            public uint PriorityClass;
+            public uint SchedulingClass;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct IO_COUNTERS
+        {
+            public ulong ReadOperationCount;
+            public ulong WriteOperationCount;
+            public ulong OtherOperationCount;
+            public ulong ReadTransferCount;
+            public ulong WriteTransferCount;
+            public ulong OtherTransferCount;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+        {
+            public JOBOBJECT_BASIC_LIMIT_INFORMATION BasicLimitInformation;
+            public IO_COUNTERS IoInfo;
+            public UIntPtr ProcessMemoryLimit;
+            public UIntPtr JobMemoryLimit;
+            public UIntPtr PeakProcessMemoryUsed;
+            public UIntPtr PeakJobMemoryUsed;
+        }
+
+        const int JobObjectExtendedLimitInformation = 9;
+        const uint JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000;
+
+        void AttachBackendToJob(Process p)
+        {
+            try
+            {
+                if (p == null) return;
+                if (jobHandle == IntPtr.Zero)
+                {
+                    jobHandle = CreateJobObject(IntPtr.Zero, null);
+                    if (jobHandle == IntPtr.Zero) return;
+                    var info = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
+                    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                    int len = Marshal.SizeOf(typeof(JOBOBJECT_EXTENDED_LIMIT_INFORMATION));
+                    IntPtr buf = Marshal.AllocHGlobal(len);
+                    try
+                    {
+                        Marshal.StructureToPtr(info, buf, false);
+                        SetInformationJobObject(jobHandle, JobObjectExtendedLimitInformation, buf, (uint)len);
+                    }
+                    finally
+                    {
+                        Marshal.FreeHGlobal(buf);
+                    }
+                }
+                AssignProcessToJobObject(jobHandle, p.Handle);
+            }
+            catch { }
+        }
 
         [DllImport("user32.dll")]
         static extern int GetWindowLong(IntPtr hWnd, int nIndex);
@@ -292,8 +412,10 @@ namespace Miyun
             Activate();
             try
             {
+                CleanupOrphanBackends();
+                EnsureLogWritable();
                 StartBackend();
-                await WaitServer(port, 90000);
+                await WaitServer(port, 90000, backend);
 
                 string dir = AppDomain.CurrentDomain.BaseDirectory;
                 string ud = Path.Combine(dir, "_wv2");
@@ -492,11 +614,72 @@ namespace Miyun
         }
 
 
+        void CleanupOrphanBackends()
+        {
+            // 1.3.16 及以前没有作业对象，壳异常退出会留下后端进程锁住 backend.log。
+            // 只有确认同一安装目录没有其他小米云实例时才清理，避免误杀正在运行的旧版实例。
+            try
+            {
+                string selfExe = Process.GetCurrentProcess().MainModule.FileName;
+                int selfId = Process.GetCurrentProcess().Id;
+                foreach (Process other in Process.GetProcessesByName("小米云"))
+                {
+                    try
+                    {
+                        if (other.Id == selfId) continue;
+                        string exe;
+                        try { exe = other.MainModule.FileName; }
+                        catch { return; }   // 拿不到路径就保守放弃清理
+                        if (string.Equals(exe, selfExe, StringComparison.OrdinalIgnoreCase)) return;
+                    }
+                    finally { other.Dispose(); }
+                }
+
+                string pythonw = Path.Combine(
+                    AppDomain.CurrentDomain.BaseDirectory, @"python\pythonw.exe");
+                if (!File.Exists(pythonw)) return;
+
+                foreach (Process p in Process.GetProcessesByName("pythonw"))
+                {
+                    try
+                    {
+                        // 只清理本目录自带解释器启动的后端，别的 pythonw 一律不动
+                        if (string.Equals(p.MainModule.FileName, pythonw,
+                                          StringComparison.OrdinalIgnoreCase))
+                        {
+                            p.Kill();
+                            p.WaitForExit(3000);
+                        }
+                    }
+                    catch { }
+                    finally { p.Dispose(); }
+                }
+            }
+            catch { }
+        }
+
+        static void EnsureLogWritable()
+        {
+            // 日志被残留后端占用时，cmd 的重定向会直接失败、后端秒退，
+            // 这里提前给出明确原因，不再让用户等满 90 秒。
+            string log = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "backend.log");
+            try
+            {
+                using (var fs = new FileStream(log, FileMode.OpenOrCreate,
+                                               FileAccess.Write, FileShare.ReadWrite)) { }
+            }
+            catch (Exception ex)
+            {
+                throw new Exception(
+                    "backend.log 被其他进程占用，后端无法启动。\n" + ex.Message);
+            }
+        }
+
         void StartBackend()
         {
             string dir = AppDomain.CurrentDomain.BaseDirectory;
             string cmd = Path.Combine(dir, "backend.cmd");
-            if (!File.Exists(cmd)) return;
+            if (!File.Exists(cmd)) throw new Exception("找不到后端启动脚本：" + cmd);
 
             var psi = new ProcessStartInfo("cmd.exe",
                 "/c \"\"" + cmd + "\" " + port + " \"" + DataDirPath() + "\"\"");
@@ -504,13 +687,18 @@ namespace Miyun
             psi.CreateNoWindow = true;
             psi.WorkingDirectory = dir;
             backend = Process.Start(psi);
+            AttachBackendToJob(backend);
         }
 
-        static async Task WaitServer(int port, int timeoutMs)
+        static async Task WaitServer(int port, int timeoutMs, Process backend)
         {
             var sw = Stopwatch.StartNew();
             while (sw.ElapsedMilliseconds < timeoutMs)
             {
+                if (backend != null && backend.HasExited)
+                    throw new Exception(
+                        "后端启动后立即退出（退出码 " + SafeExitCode(backend) + "）。" +
+                        BackendLogHint());
                 try
                 {
                     var req = (HttpWebRequest)WebRequest.Create(
@@ -525,7 +713,38 @@ namespace Miyun
                 catch { }
                 await Task.Delay(200);
             }
-            throw new Exception("后端 90 秒内没有就绪（端口 " + port + "）");
+            throw new Exception("后端 90 秒内没有就绪（端口 " + port + "）。" + BackendLogHint());
+        }
+
+        static string SafeExitCode(Process p)
+        {
+            try { return p.ExitCode.ToString(); }
+            catch { return "未知"; }
+        }
+
+        static string BackendLogHint()
+        {
+            try
+            {
+                string log = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "backend.log");
+                if (!File.Exists(log)) return "\n没有找到 backend.log。";
+                string text;
+                using (var fs = new FileStream(log, FileMode.Open,
+                                               FileAccess.Read, FileShare.ReadWrite))
+                using (var sr = new StreamReader(fs, System.Text.Encoding.UTF8))
+                {
+                    text = sr.ReadToEnd();
+                }
+                text = text.Trim();
+                if (text.Length > 1200) text = "…" + text.Substring(text.Length - 1200);
+                return text.Length == 0
+                    ? "\nbackend.log 是空的。"
+                    : "\n\n日志末尾：\n" + text;
+            }
+            catch (Exception ex)
+            {
+                return "\n无法读取 backend.log：" + ex.Message;
+            }
         }
 
         void KillBackend()
